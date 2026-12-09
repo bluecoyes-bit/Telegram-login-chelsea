@@ -326,6 +326,51 @@ async def test_prompt_preview_groups_and_auto_learn(client, dashboard, monkeypat
     assert groups['defaults']['blocked_keywords'] == ['spam']
 
 
+async def test_training_examples_api_workflow(client, dashboard):
+    _, db, _ = dashboard
+    status, added = await jpost(client, '/api/training/examples', {
+        'user_text': 'Where is your office?',
+        'model_reply': 'Our office is in Pune.',
+        'first_name': 'Manual'}, headers=headers())
+    assert status == 200 and added['example']['status'] == 'approved'
+    example_id = added['example']['id']
+
+    from datetime import datetime, timezone
+    await db.collection('training_examples').insert_one({
+        '_id': 'train_p1', 'id': 'train_p1', 'user_id': 5,
+        'first_name': '', 'user_text': 'Pending question here?',
+        'model_reply': 'Pending reply text.', 'source': 'telegram-group',
+        'status': 'pending', 'created_at': datetime.now(timezone.utc)})
+
+    status, listing = await jget(client, '/api/training/examples', headers=headers())
+    assert status == 200 and listing['total'] == 2
+    assert listing['counts'] == {'approved': 1, 'pending': 1, 'rejected': 0}
+    assert listing['auto_capture'] is True
+
+    status, _ = await jpost(client, f'/api/training/examples/{example_id}/status',
+                            {'status': 'rejected'}, headers=headers())
+    assert status == 200
+    _, exported = await jget(client, '/api/training/export?status=approved',
+                             headers=headers())
+    assert exported['count'] == 0
+    status, _ = await jpost(client, f'/api/training/examples/{example_id}/status',
+                            {'status': 'approved'}, headers=headers())
+    assert status == 200
+    _, exported = await jget(client, '/api/training/export?status=approved',
+                             headers=headers())
+    assert exported['count'] == 1 and 'Our office is in Pune.' in exported['content']
+
+    status, settings = await jpost(client, '/api/training/settings',
+                                   {'auto_capture': False}, headers=headers())
+    assert status == 200 and settings['auto_capture'] is False
+
+    response = await client.delete(f'/api/training/examples/{example_id}',
+                                   headers=headers())
+    assert response.status == 200
+    _, listing = await jget(client, '/api/training/examples', headers=headers())
+    assert listing['total'] == 1
+
+
 async def test_prompt_preview_folds_flat_persona_fields_and_new_styles(
         client, dashboard, monkeypatch):
     server, db, _ = dashboard

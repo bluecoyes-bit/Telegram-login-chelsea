@@ -166,6 +166,49 @@ class LearningService:
     def pending(self) -> int:
         return len(self._buffer)
 
+    # ---- training examples (reviewed Q/A pairs) ----
+
+    async def capture_turn(self, user_id, user_text, reply_text,
+                           scope=None) -> str | None:
+        '''Store a successful group turn as a pending training example.
+
+        Private chats are never captured and texts containing private
+        information are skipped, matching the lesson-privacy rules. The
+        operator approves/rejects these in the dashboard Training section;
+        only approved examples reach prompts.
+        '''
+        if not str(scope or '').startswith('group'):
+            return None
+        if self.persona is None:
+            return None
+        user = str(user_text or '').strip()[:1000]
+        reply = str(reply_text or '').strip()[:1000]
+        if len(user) < 4 or len(reply) < 4:
+            return None
+        if _contains_private_info(user) or _contains_private_info(reply):
+            return None
+        db = self.persona.db
+        if (await db.get_meta('training_auto_capture')) == '0':
+            return None
+        col = db.collection('training_examples')
+        existing = await col.find_one({
+            'user_id': int(user_id), 'user_text': user, 'model_reply': reply})
+        if existing:
+            return existing.get('id')
+        example_id = 'train_' + secrets.token_hex(6)
+        await col.insert_one({
+            '_id': example_id, 'id': example_id, 'user_id': int(user_id),
+            'first_name': '', 'user_text': user, 'model_reply': reply,
+            'source': 'telegram-group', 'status': 'pending',
+            'created_at': datetime.now(timezone.utc),
+        })
+        total = await col.count_documents({})
+        excess = total - 500
+        if excess > 0:
+            async for doc in col.find({}).sort('created_at', 1).limit(excess):
+                await col.delete_one({'_id': doc['_id']})
+        return example_id
+
     # ---- model calls ----
 
     async def _ask(self, instruction: str, content: str, max_tokens: int) -> list:

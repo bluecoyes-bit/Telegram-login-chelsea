@@ -114,7 +114,8 @@ def build_services(cfg: AppConfig, db: Database) -> Services:
                        image_engine=image_engine, audio_engine=audio_engine,
                        web_search=web_search, url_opener=url_opener,
                        files_rag=files_rag, memory=memory, persona=persona,
-                       learning_collector=learning.collect)
+                       learning_collector=learning.collect,
+                       training_collector=learning.capture_turn)
     commands = CommandCenter(cfg, db, persona, groups)
     services = Services(cfg=cfg, db=db, registry=registry, chat=chat,
                         files_proc=files_proc, files_rag=files_rag,

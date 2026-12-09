@@ -18,8 +18,9 @@ from io import BytesIO
 import mimetypes
 import os
 import re
+import secrets
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote, urlsplit, urlunsplit
 
@@ -1732,6 +1733,83 @@ class DashboardServer:
             out.append(item)
         return self._ok(history=out)
 
+    # ---- training examples (reviewed Q/A pairs) ----
+
+    def _training_view(self, doc: dict) -> dict:
+        item = dict(doc)
+        item.pop('_id', None)
+        item['created_at'] = _json_safe(item.get('created_at'))
+        return item
+
+    async def training_examples(self, request):
+        col = self.db.collection('training_examples')
+        if request.method == 'GET':
+            docs = [self._training_view(doc) async for doc in
+                    col.find({}).sort('created_at', -1).limit(500)]
+            counts = {'approved': 0, 'pending': 0, 'rejected': 0}
+            for doc in docs:
+                if doc.get('status') in counts:
+                    counts[doc['status']] += 1
+            wanted = str(request.query.get('status') or '')
+            shown = [d for d in docs if not wanted or d.get('status') == wanted]
+            return self._ok(examples=shown, total=len(docs), counts=counts,
+                            auto_capture=(await self.db.get_meta(
+                                'training_auto_capture')) != '0')
+        body = await self._json(request)
+        user_text = str(body.get('user_text') or '').strip()
+        reply = str(body.get('model_reply') or '').strip()
+        if not user_text or not reply:
+            return self._fail('user_text and model_reply are required')
+        example_id = 'train_' + secrets.token_hex(6)
+        doc = {
+            '_id': example_id, 'id': example_id, 'user_id': 0,
+            'first_name': str(body.get('first_name') or 'Training')[:100],
+            'user_text': user_text[:1000], 'model_reply': reply[:1000],
+            'source': 'manual', 'status': 'approved',
+            'created_at': datetime.now(timezone.utc),
+        }
+        await col.insert_one(doc)
+        return self._ok(example=self._training_view(doc))
+
+    async def training_example_status(self, request):
+        example_id = request.match_info['id']
+        body = await self._json(request)
+        status = str(body.get('status') or '')
+        if status not in ('approved', 'rejected', 'pending'):
+            return self._fail('status must be approved, rejected or pending')
+        result = await self.db.collection('training_examples').update_one(
+            {'id': example_id}, {'$set': {'status': status}})
+        if not getattr(result, 'matched_count', 0):
+            return self._fail('Training example not found', 404)
+        return self._ok(id=example_id, status=status)
+
+    async def training_example_delete(self, request):
+        result = await self.db.collection('training_examples').delete_one(
+            {'id': request.match_info['id']})
+        return self._ok(deleted=getattr(result, 'deleted_count', 0) > 0)
+
+    async def training_settings(self, request):
+        if request.method == 'GET':
+            return self._ok(auto_capture=(await self.db.get_meta(
+                'training_auto_capture')) != '0')
+        body = await self._json(request)
+        if 'auto_capture' in body:
+            enabled = bool(body.get('auto_capture'))
+        else:
+            enabled = (await self.db.get_meta('training_auto_capture')) == '0'
+        await self.db.set_meta('training_auto_capture', '1' if enabled else '0')
+        return self._ok(auto_capture=enabled)
+
+    async def training_export(self, request):
+        wanted = str(request.query.get('status') or 'approved')
+        docs = [doc async for doc in self.db.collection('training_examples')
+                .find({'status': wanted}).sort('created_at', 1).limit(5000)]
+        lines = [json.dumps({'user_text': doc.get('user_text') or '',
+                             'model_reply': doc.get('model_reply') or ''},
+                            ensure_ascii=False) for doc in docs]
+        return self._ok(content=''.join(line + chr(10) for line in lines),
+                        count=len(lines))
+
     # ---- group member / message management ----
 
     async def _group_actor_scope(self, body):
@@ -2198,6 +2276,13 @@ class DashboardServer:
             ('DELETE', '/api/schedule/{id}', self.schedule_delete),
             ('POST', '/api/learning/run', self.learning_run),
             ('GET', '/api/learning/history', self.learning_history),
+            ('GET', '/api/training/examples', self.training_examples),
+            ('POST', '/api/training/examples', self.training_examples),
+            ('POST', '/api/training/examples/{id}/status', self.training_example_status),
+            ('DELETE', '/api/training/examples/{id}', self.training_example_delete),
+            ('GET', '/api/training/settings', self.training_settings),
+            ('POST', '/api/training/settings', self.training_settings),
+            ('GET', '/api/training/export', self.training_export),
             ('POST', '/api/web-search', self.web_search),
             ('GET', '/api/web-search-history', self.web_search_history),
             ('GET', '/api/telegram', self.telegram),

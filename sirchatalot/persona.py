@@ -310,6 +310,23 @@ class PersonaStore:
             lines.append('\n# Learned operator instructions')
             lines += [f'- {lesson}' for lesson in lessons[-40:]]
 
+        # Approved training examples (operator-reviewed Q/A pairs) act as
+        # few-shot style guidance; pending/rejected ones never reach prompts.
+        try:
+            approved = [doc async for doc in
+                        self.db.collection('training_examples')
+                        .find({'status': 'approved'})
+                        .sort('created_at', -1).limit(5)]
+        except Exception:
+            approved = []
+        if approved:
+            lines.append('\n# Approved training examples')
+            lines.append('Answer in the same style as these examples:')
+            for doc in reversed(approved):
+                lines.append(f"User: {str(doc.get('user_text') or '')[:300]}")
+                lines.append(
+                    f"Assistant: {str(doc.get('model_reply') or '')[:500]}")
+
         if learning.get('link_policy') == 'block':
             lines.append('\n# Links')
             lines.append('- Do not send links unless the operator explicitly asks.')

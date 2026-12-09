@@ -980,6 +980,71 @@ async def test_chat_turns_feed_auto_learning(db):
     assert collected[0][2] == 'Reply in Bengali from now on'
 
 
+async def test_training_capture_group_only_privacy_and_dedupe(db):
+    from sirchatalot.learning_loop import LearningService
+    persona = PersonaStore(db)
+    service = LearningService(persona, _FakeLearningEngine([]))
+    # private chats are never captured
+    assert await service.capture_turn(
+        1, 'hello there friend', 'hi reply text here', 'private') is None
+    # private information is never captured, even from groups
+    assert await service.capture_turn(
+        7, 'My email is rahul@example.com, write to me',
+        'Sure, will do that', 'group:-100') is None
+    example_id = await service.capture_turn(
+        7, 'Where is the workshop located?',
+        'Our workshop is near Station Road.', 'group:-100')
+    assert example_id
+    # identical turn dedupes to the same example
+    again = await service.capture_turn(
+        7, 'Where is the workshop located?',
+        'Our workshop is near Station Road.', 'group:-100')
+    assert again == example_id
+    docs = [doc async for doc in db.collection('training_examples').find({})]
+    assert len(docs) == 1 and docs[0]['status'] == 'pending'
+    # auto-capture off: nothing new is stored
+    await db.set_meta('training_auto_capture', '0')
+    assert await service.capture_turn(
+        7, 'Another different question here?',
+        'Another different answer here.', 'group:-100') is None
+    assert await db.collection('training_examples').count_documents({}) == 1
+
+
+async def test_prompt_block_includes_only_approved_training_examples(db):
+    from datetime import datetime, timezone
+    persona = PersonaStore(db)
+    col = db.collection('training_examples')
+    await col.insert_one({
+        'id': 'train_a', 'user_id': 0, 'user_text': 'How do I reset it?',
+        'model_reply': 'Go to Settings then Security.',
+        'source': 'manual', 'status': 'approved',
+        'created_at': datetime.now(timezone.utc)})
+    await col.insert_one({
+        'id': 'train_p', 'user_id': 0, 'user_text': 'Pending question here?',
+        'model_reply': 'PENDINGREPLYXYZ',
+        'source': 'manual', 'status': 'pending',
+        'created_at': datetime.now(timezone.utc)})
+    block = await persona.prompt_block(scope='private')
+    assert 'Go to Settings then Security.' in block
+    assert 'PENDINGREPLYXYZ' not in block
+
+
+async def test_chat_turns_feed_training_capture(db):
+    from tests.test_agent import text_result
+    collected = []
+
+    async def collector(*args):
+        collected.append(args)
+
+    manager, _ = make_manager(
+        db, [text_result('Our workshop is near Station Road.')],
+        persona=PersonaStore(db), training_collector=collector)
+    outcome = await manager.process_text(
+        3, 'Where is the workshop located?', scope='group:-5')
+    assert outcome.text == 'Our workshop is near Station Road.'
+    assert collected and collected[0][3] == 'group:-5'
+
+
 async def test_join_link_placeholder_and_inline_moderated_link(db):
     groups = GroupStore(db)
     await groups.ensure_group(-1, 'Team')
@@ -1310,7 +1375,9 @@ def test_prompt_setup_has_complete_example_and_sliders():
                    'LEARN FROM RECENT CHATS NOW', '/api/learning/run',
                    '/api/learning/history', 'id="learningHistory"', 'scroll-box',
                    'Groups (global defaults):', 'Auto-learn from chats: on',
-                   'id="lAutoLearn"'):
+                   'id="lAutoLearn"', 'data-action="training-add"',
+                   'data-action="training-export"', '/api/training/examples',
+                   'id="trUser"'):
         assert marker in html
 
 
