@@ -226,6 +226,27 @@ async def test_group_settings_update_and_business(db):
     assert record['business']['name'] == 'Acme'
 
 
+async def test_global_defaults_inherit_to_existing_groups(db):
+    '''Unpinned keys follow global defaults; pinned keys stay group-specific.'''
+    groups = GroupStore(db)
+    await groups.ensure_group(-100, 'Demo')
+    assert (await groups.effective_settings(-100))['link_removal'] is True
+    await groups.save_global_settings(
+        {'link_removal': False, 'welcome_message': 'Global welcome'})
+    effective = await groups.effective_settings(-100)
+    assert effective['link_removal'] is False
+    assert effective['welcome_message'] == 'Global welcome'
+    # pin one key for this group only
+    await groups.update_settings(-100, {'welcome_message': 'Own welcome'})
+    record = await groups.get_group(-100)
+    assert record['settings'] == {'welcome_message': 'Own welcome'}
+    await groups.save_global_settings(
+        {'welcome_message': 'Global v2', 'link_removal': True})
+    effective = await groups.effective_settings(-100)
+    assert effective['welcome_message'] == 'Own welcome'
+    assert effective['link_removal'] is True
+
+
 async def test_group_moderation_links_abuse_fraud_threat():
     settings = dict(DEFAULT_GROUP_SETTINGS, links_allowed=False)
     link = GroupStore.moderate('visit https://spam.example now', settings)
@@ -238,6 +259,13 @@ async def test_group_moderation_links_abuse_fraud_threat():
     assert any(a['reason'] == 'threat' for a in threat)
     # admins are exempt
     assert GroupStore.moderate('you are a chutiya', settings, is_admin=True) == []
+    # media with no text at all: bot removal still applies, others pass
+    assert GroupStore.moderate('', settings, sender_is_bot=True) == [
+        {'action': 'delete', 'reason': 'bot message'}]
+    assert GroupStore.moderate('', settings) == []
+    # a media caption is moderated exactly like message text
+    caption = GroupStore.moderate('you are a chutiya', settings)
+    assert any(a['reason'] == 'abuse' for a in caption)
 
 
 async def test_group_reply_gating_modes():
@@ -722,6 +750,14 @@ async def test_group_member_and_message_actions(api):
     assert kwargs['permissions'].can_send_messages is False
     assert 'until_date' in kwargs
 
+    # explicit 0 minutes means indefinite: no until_date at all
+    indef = await (await api.post(base, json={'action': 'mute', 'minutes': 0})).json()
+    assert indef['ok'] is True
+    kind, kwargs = api.moderation_calls[-1]
+    assert kind == 'restrict_chat_member' and 'until_date' not in kwargs
+    negative = await api.post(base, json={'action': 'mute', 'minutes': -5})
+    assert negative.status == 400
+
     kicked = await (await api.post(base, json={'action': 'kick'})).json()
     assert kicked['ok'] is True
     kind, kwargs = api.moderation_calls[-1]
@@ -812,6 +848,53 @@ async def test_schedule_one_time_media_notify_and_autodelete(api, db):
     assert bot.deleted == [{'chat_id': -100, 'message_id': 55}]
 
 
+async def test_schedule_timezone_grace_and_entry_isolation(api, db):
+    from datetime import datetime, timezone
+    await api.post('/api/groups', json={'chat_id': '-100', 'title': 'A'})
+    await api.post('/api/groups', json={'chat_id': '-200', 'title': 'B'})
+    bad_tz = await api.post('/api/schedule', json={
+        'hour': 9, 'minute': 30, 'text': 'Bad zone', 'timezone': 'Mars/Olympus'})
+    assert bad_tz.status == 400
+    saved = await (await api.post('/api/schedule', json={
+        'hour': 9, 'minute': 30, 'text': 'TZ post', 'timezone': 'Asia/Kolkata',
+        'group_ids': ['-100'], 'verified_only': False})).json()
+    assert saved['schedule']['timezone'] == 'Asia/Kolkata'
+    # a broken entry (photo kind, bot has no send_photo) must not stop others
+    await db.save_scheduled({'id': 'broken1', 'hour': 9, 'minute': 30,
+                             'text': 'Broken', 'kind': 'photo', 'media': 'x',
+                             'group_ids': ['-200'], 'timezone': 'Asia/Kolkata',
+                             'enabled': True})
+    await db.save_scheduled({'id': 'good2', 'hour': 9, 'minute': 30,
+                             'text': 'After broken', 'group_ids': ['-200'],
+                             'timezone': 'Asia/Kolkata',
+                             'enabled': True})
+
+    from sirchatalot.broadcasts import ScheduleService
+    from sirchatalot.groups import GroupStore
+
+    class Bot:
+        def __init__(self):
+            self.sent = []
+
+        async def send_message(self, **kwargs):
+            self.sent.append(kwargs)
+            return type('M', (), {'message_id': 1})()
+
+    bot = Bot()
+    service = ScheduleService(db, GroupStore(db), bot)
+    # 09:35 IST == 04:05 UTC: inside the 15-minute catch-up grace window
+    await service.tick(datetime(2026, 11, 26, 4, 5, tzinfo=timezone.utc))
+    texts = [m.get('text') for m in bot.sent]
+    assert 'TZ post' in texts and 'After broken' in texts
+    # dedupe: same window again sends nothing twice
+    await service.tick(datetime(2026, 11, 26, 4, 6, tzinfo=timezone.utc))
+    assert len(bot.sent) == 2
+    # outside grace (16 minutes late for a daily entry) nothing fires
+    await db.set_meta('bot_paused', '0')
+    await service.tick(datetime(2026, 11, 27, 4, 16, tzinfo=timezone.utc))
+    assert len(bot.sent) == 2
+
+
 class _FakeLearningEngine:
     def __init__(self, outputs):
         self.outputs = list(outputs)
@@ -827,13 +910,15 @@ async def test_auto_learning_extracts_and_dedupes(db):
     persona = PersonaStore(db)
     await persona.save_learning({'lessons': [{'text': 'Always answer briefly'}]})
     engine = _FakeLearningEngine(
-        ['["User prefers Bengali replies", "User prefers Bengali replies always"]'])
+        ['["User prefers Bengali replies", "User prefers Bengali replies always", '
+         '"User lives in Pune, email rahul@example.com or call 9812345678"]'])
     service = LearningService(persona, engine)
     service.collect(7, 'Please reply in Bengali only, English is hard for me',
                     'Thik hai, ekhon theke Banglay kotha bolbo', 'group:-100')
+    # private turns are never queued: lessons are shared with every chat
     service.collect(7, 'I also want very short answers please',
                     'Obosshoi, chhoto kore bolbo', None)
-    assert service.pending == 2
+    assert service.pending == 1
     assert await service.run_once() == 1
     learning = await persona.get_learning()
     assert [x['text'] for x in learning['lessons']] == [
@@ -843,9 +928,9 @@ async def test_auto_learning_extracts_and_dedupes(db):
     history = [doc async for doc in db.collection('learning_history').find({})]
     assert len(history) == 1
     assert history[0]['learned'] == ['User prefers Bengali replies']
-    assert history[0]['count'] == 1 and history[0]['turns'] == 2
+    assert history[0]['count'] == 1 and history[0]['turns'] == 1
     # the same learning is not added twice on the next pass
-    service.collect(7, 'Please reply in Bengali only please', 'ok', 'private')
+    service.collect(7, 'Please reply in Bengali only please', 'ok', 'group:-100')
     engine.outputs.append('["User prefers Bengali replies"]')
     assert await service.run_once() == 0
 
@@ -874,7 +959,7 @@ async def test_auto_learning_consolidates_when_list_grows(db):
         '["Be brief", "Be friendly"]'])
     service = LearningService(persona, engine)
     service.collect(1, 'Remember that winters are very cold here',
-                    'Noted, winters are cold there', 'private')
+                    'Noted, winters are cold there', 'group:-5')
     assert await service.run_once() == 1
     learning = await persona.get_learning()
     assert [x['text'] for x in learning['lessons']] == ['Be brief', 'Be friendly']
@@ -1220,7 +1305,7 @@ def test_prompt_setup_has_complete_example_and_sliders():
     # settings panel enlarge control and group management controls are wired
     for marker in ('data-action="drawer-expand"', 'id="i-expand"', 'drawer-big',
                    'data-action="group-member"', 'data-action="group-message"',
-                   'blockedKeywords', 'id="schDate"', 'bcDeleteAfter',
+                   'blockedKeywords', 'id="schDate"', 'id="schTimezone"', 'bcDeleteAfter',
                    'group-owner-remove', 'data-action="lesson-edit"',
                    'LEARN FROM RECENT CHATS NOW', '/api/learning/run',
                    '/api/learning/history', 'id="learningHistory"', 'scroll-box',

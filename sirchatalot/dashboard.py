@@ -1683,6 +1683,13 @@ class DashboardServer:
             return self._fail('delete_after_seconds must be a number')
         if not 0 <= delete_after <= 86400:
             return self._fail('delete_after_seconds must be between 0 and 86400')
+        zone_name = str(body.get('timezone') or '').strip()
+        if zone_name:
+            try:
+                from zoneinfo import ZoneInfo
+                ZoneInfo(zone_name)
+            except Exception:
+                return self._fail('Invalid timezone')
         entry = {
             'id': str(body.get('id') or new_schedule_id()),
             'hour': hour,
@@ -1691,6 +1698,7 @@ class DashboardServer:
             'kind': kind,
             'media': str(body.get('media') or ''),
             'delete_after_seconds': delete_after,
+            'timezone': zone_name,
             'notify_admin': bool(body.get('notify_admin')),
             'text': text[:4000],
             'group_ids': [str(x) for x in (body.get('group_ids') or [])],
@@ -1775,10 +1783,15 @@ class DashboardServer:
         try:
             if action in ('mute', 'temp_mute'):
                 from telegram import ChatPermissions
+                raw_minutes = body.get('minutes')
                 try:
-                    minutes = int(body.get('minutes') or 10)
+                    # Missing/blank means the default 10 minutes; an explicit
+                    # 0 means indefinite (no until_date) and must stay 0.
+                    minutes = 10 if raw_minutes in (None, '') else int(raw_minutes)
                 except (TypeError, ValueError):
                     return self._fail('minutes must be a number')
+                if minutes < 0:
+                    return self._fail('minutes must not be negative')
                 kwargs = {'chat_id': int(chat_id), 'user_id': user_id,
                           'permissions': ChatPermissions(can_send_messages=False)}
                 if minutes > 0:

@@ -1090,6 +1090,7 @@ async function showGroups(){
     ${field('Group ids (blank = verified groups)',`<input id="schGroups" placeholder="-100123">`)}
     <label class="row"><input type="checkbox" id="schVerified" checked> Verified groups only</label>
     ${field('Date (blank = daily, otherwise one-time)','<input id="schDate" type="date">')}
+    ${field('Timezone (blank = server time)','<input id="schTimezone" placeholder="Asia/Kolkata">')}
     ${field('Media type',`<select id="schKind"><option value="text">Text only</option><option value="photo">Photo</option><option value="video">Video</option><option value="document">Document</option></select>`)}
     ${field('file_id / public URL (media only)','<input id="schMedia" placeholder="AgAC… or https://…">')}
     ${field('Auto-delete after (seconds, 0 = keep)','<input id="schDeleteAfter" type="number" min="0" value="0">')}
@@ -1150,7 +1151,7 @@ function renderBroadcastLog(history){
 function renderSchedules(schedules){
   const box=$('#scheduleList'); if(!box) return;
   box.innerHTML=(schedules&&schedules.length)?schedules.map(s=>`<div class="list-item" style="display:block">
-    <div class="row"><b>${s.date?esc(s.date):'Daily'} ${String(s.hour).padStart(2,'0')}:${String(s.minute||0).padStart(2,'0')}</b>${s.kind&&s.kind!=='text'?'<span class="badge">'+esc(s.kind)+'</span>':''}
+    <div class="row"><b>${s.date?esc(s.date):'Daily'} ${String(s.hour).padStart(2,'0')}:${String(s.minute||0).padStart(2,'0')}</b>${s.kind&&s.kind!=='text'?'<span class="badge">'+esc(s.kind)+'</span>':''}${s.timezone?'<span class="badge">'+esc(s.timezone)+'</span>':''}
     <span class="badge ${s.enabled?'lime':'red'}">${s.enabled?'on':'off'}</span></div>
     <div class="hint">${esc(s.text)}</div>
     <div class="row" style="margin-top:6px"><button class="btn sm" data-action="schedule-toggle" data-id="${esc(s.id)}" data-enabled="${s.enabled?'0':'1'}">${s.enabled?'Disable':'Enable'}</button>
@@ -1183,6 +1184,7 @@ async function addSchedule(){
     group_ids:String($('#schGroups').value).split(',').map(x=>x.trim()).filter(Boolean),
     verified_only:$('#schVerified').checked,
     date:$('#schDate').value,kind:$('#schKind').value,media:$('#schMedia').value.trim(),
+    timezone:$('#schTimezone').value.trim(),
     delete_after_seconds:Number($('#schDeleteAfter').value)||0,
     notify_admin:$('#schNotify').checked};
   if(!body.text){ toast('Enter a message',true); return; }

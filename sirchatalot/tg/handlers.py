@@ -467,7 +467,7 @@ async def _group_message_allowed(update, context, services) -> bool:
             if url:
                 button_urls.append(url)
     moderation_text = '\n'.join(
-        [message.text or ''] + button_urls)
+        [message.text or message.caption or ''] + button_urls)
     actions = GroupStore.moderate(
         moderation_text, settings, is_admin=is_admin,
         sender_is_bot=bool(sender and sender.is_bot), is_self=False,
@@ -486,15 +486,17 @@ async def _group_message_allowed(update, context, services) -> bool:
         except Exception:
             logger.debug('Could not log group moderation', exc_info=True)
         return False
-    text = message.text or ''
+    text = message.text or message.caption or ''
     mentioned = bool(
         context.bot.username
         and f'@{context.bot.username}'.casefold() in text.casefold())
     reply = message.reply_to_message
     reply_to_bot = bool(
         reply and reply.from_user and reply.from_user.id == context.bot.id)
+    # Media without any text/caption still counts as content for gating.
     return GroupStore.should_reply(
-        text, settings, is_reply_to_bot=reply_to_bot, mentioned=mentioned,
+        text or 'media', settings, is_reply_to_bot=reply_to_bot,
+        mentioned=mentioned,
         is_bot=bool(sender and sender.is_bot), behaviour=behaviour)
 
 
@@ -531,6 +533,9 @@ async def undo_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 @is_authorized
 async def answer_voice_or_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = get_services(context)
+    if _is_group_chat(update.effective_chat) and not await _group_message_allowed(
+            update, context, services):
+        return
     if services.chat.audio_engine is None:
         await update.effective_message.reply_text('Sorry, speech-to-text is not available.')
         return
@@ -560,6 +565,14 @@ async def answer_voice_or_video(update: Update, context: ContextTypes.DEFAULT_TY
 @is_authorized
 async def process_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = get_services(context)
+    scope = history_id = group = None
+    if _is_group_chat(update.effective_chat):
+        if not await _group_message_allowed(update, context, services):
+            return
+        scope = f'group:{update.effective_chat.id}'
+        history_id = update.effective_chat.id
+        if getattr(services, 'groups', None) is not None:
+            group = await services.groups.effective_settings(history_id)
     user_id = update.effective_user.id
     spec = await services.registry.spec_for_user(user_id)
     if not spec.vision:
@@ -580,8 +593,9 @@ async def process_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         if caption:
             status = StatusReporter(update)
             async with typing_action(context, update.effective_chat.id):
-                outcome = await services.chat.process_text(user_id, caption,
-                                                           on_status=status)
+                outcome = await services.chat.process_text(
+                    user_id, caption, on_status=status, scope=scope,
+                    history_id=history_id, group=group)
             await status.cleanup()
             await _reply_outcome(update, context, outcome)
         else:
@@ -614,6 +628,9 @@ async def imagine_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 @is_authorized
 async def downloader(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = get_services(context)
+    if _is_group_chat(update.effective_chat) and not await _group_message_allowed(
+            update, context, services):
+        return
     if services.files_rag is None:
         await update.effective_message.reply_text('Sorry, working with files is not enabled.')
         return

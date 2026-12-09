@@ -130,6 +130,35 @@ def _as_list(value) -> list:
     return out
 
 
+def _overrides(raw: dict | None, defaults: dict) -> dict:
+    '''Only the keys whose normalized value differs from the global defaults.
+
+    Group records store overrides, not snapshots: effective settings are
+    ``normalize_settings(overrides, defaults)``, so changing a global default
+    propagates to every group that has not pinned that key. A legacy full
+    snapshot rebase itself on the next save through this function.
+    '''
+    out = {}
+    for key, value in (raw or {}).items():
+        if key in BOOLEAN_KEYS:
+            normalized = _as_bool(value, bool(defaults.get(key)))
+        elif key in TEXT_KEYS:
+            normalized = str(value or '')[:4000]
+        elif key in LIST_KEYS:
+            normalized = _as_list(value)
+        elif key in INT_KEYS:
+            low, high = INT_KEYS[key]
+            normalized = _as_int(value, int(defaults.get(key, low)), low, high)
+        elif key == 'group_mode':
+            mode = str(value or '').strip().casefold()
+            normalized = mode if mode in ('all', 'mentions') else defaults.get(key)
+        else:
+            continue
+        if normalized != defaults.get(key):
+            out[key] = normalized
+    return out
+
+
 def normalize_settings(raw: dict | None,
                         base: dict | None = None) -> dict:
     '''Coerce a partial settings document into the supported shape.'''
@@ -170,10 +199,11 @@ class GroupStore:
     async def ensure_group(self, chat_id: int | str, title: str | None = None) -> dict:
         record = await self.db.get_group(chat_id)
         if record is None:
-            settings = await self.global_settings()
+            # New groups store no settings snapshot: they inherit the global
+            # defaults until an operator pins a group-specific override.
             await self.db.save_group(chat_id, {
                 'title': title or '',
-                'settings': settings,
+                'settings': {},
                 'business': {},
                 'owner_ids': [],
                 'status': 'active',
@@ -201,9 +231,11 @@ class GroupStore:
 
     async def update_settings(self, chat_id: int | str, data: dict) -> dict:
         record = await self.ensure_group(chat_id)
-        current = normalize_settings(record.get('settings'))
-        merged = normalize_settings(data, current)
-        fields = {'settings': merged}
+        defaults = await self.global_settings()
+        merged_raw = {**(record.get('settings') or {}), **(data or {})}
+        overrides = _overrides(merged_raw, defaults)
+        merged = normalize_settings(overrides, defaults)
+        fields = {'settings': overrides}
         # Keep the business view in sync with the editable business fields.
         business = dict(record.get('business') or {})
         changed = False
@@ -221,10 +253,12 @@ class GroupStore:
         if key not in DEFAULT_GROUP_SETTINGS:
             return False
         record = await self.ensure_group(chat_id)
-        current = normalize_settings(record.get('settings'))
-        current[key] = value
-        merged = normalize_settings(current)
-        fields = {'settings': merged}
+        defaults = await self.global_settings()
+        raw = dict(record.get('settings') or {})
+        raw[key] = value
+        overrides = _overrides(raw, defaults)
+        merged = normalize_settings(overrides, defaults)
+        fields = {'settings': overrides}
         if key in ('name', 'join_link', 'notes', 'welcome_message'):
             business = dict(record.get('business') or {})
             business[key] = merged[key]
@@ -403,12 +437,15 @@ class GroupStore:
                  allowed_links: list[str] | None = None,
                  blocked_links: list[str] | None = None) -> list[dict]:
         '''Return moderation actions for one message. Admins are exempt.'''
-        if is_admin or not text:
+        if is_admin:
+            return []
+        # Bot removal applies even when the message carries no text at all
+        # (voice/video/document posts), so it must precede the empty check.
+        if sender_is_bot and not is_self and settings.get('bot_removal'):
+            return [{'action': 'delete', 'reason': 'bot message'}]
+        if not text:
             return []
         actions: list[dict] = []
-        if sender_is_bot and not is_self and settings.get('bot_removal'):
-            actions.append({'action': 'delete', 'reason': 'bot message'})
-            return actions
 
         links = [m.group(0).rstrip('.,;:!?)\'"]') for m in LINK_RE.finditer(text)]
         if links:

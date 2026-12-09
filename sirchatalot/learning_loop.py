@@ -1,8 +1,10 @@
 '''
 Automatic recursive learning from conversations.
 
-ChatManager queues every finished turn (user message + bot reply, private
-and group) via ``collect``. Periodically — and on demand from the dashboard
+ChatManager queues every finished group turn (user message + bot reply) via
+``collect`` — private chats are never queued, and extracted candidates are
+PII-filtered before saving, because lessons are shared into every chat's
+prompt. Periodically — and on demand from the dashboard
 Learning tab — the service asks the model to extract durable, short lessons
 from recent turns, dedupes them against what is already stored, appends the
 new ones, and consolidates (merge + shorten) the whole list whenever it
@@ -36,7 +38,10 @@ EXTRACT_INSTRUCTION = (
     'only lasting facts, user preferences, corrections, decisions, company or '
     'project details, and recurring instructions worth remembering in future '
     'chats. Ignore greetings, small talk, one-off questions and anything already '
-    'obvious. If nothing is worth remembering, return [].')
+    'obvious. Never include private information about a specific person — no '
+    'names, locations, employers, contact details, ids or personal circumstances; '
+    'only general, reusable instructions and preferences. If nothing is worth '
+    'remembering, return [].')
 
 CONSOLIDATE_INSTRUCTION = (
     'Merge the numbered lessons below into a shorter deduplicated list. Return '
@@ -74,6 +79,26 @@ def _similar(left: str, right: str) -> bool:
 def _lesson_texts(lessons) -> list:
     return [str(item.get('text') or '') for item in (lessons or [])
             if isinstance(item, dict) and str(item.get('text') or '').strip()]
+
+
+# Lessons are shared into every chat's prompt, so anything that identifies a
+# specific person must never become a lesson — even from group turns.
+_PRIVATE_INFO_RES = [
+    re.compile(r'[\w.+-]+@[\w-]+\.[\w.]+'),                       # email
+    re.compile(r'https?://|www\.|t\.me/'),                       # links
+    re.compile(r'(?<!\w)@[\w]{3,}'),                             # @handles
+    re.compile(r'\d[\d\s-]{6,}\d'),                              # phones / long ids
+    re.compile(r'\b(password|passwd|passcode|otp|pin code|api key|secret)\b', re.IGNORECASE),
+    re.compile(r'\b(user|he|she|they|admin)\s+(lives?|living|works?|working|'
+               r'is named|named|name is|age is|aged|from)\b', re.IGNORECASE),
+    re.compile(r'\b(my|his|her|their)\s+(name|address|phone|email|age|job|workplace)\b',
+               re.IGNORECASE),
+    re.compile(r'\b(lives?|living) in\b', re.IGNORECASE),
+]
+
+
+def _contains_private_info(text: str) -> bool:
+    return any(pattern.search(text) for pattern in _PRIVATE_INFO_RES)
 
 
 def _parse_string_list(raw) -> list:
@@ -118,13 +143,17 @@ class LearningService:
     # ---- collection (called synchronously from ChatManager) ----
 
     def collect(self, user_id, user_text, reply_text, scope=None) -> None:
+        # Shared lessons must never contain private-chat content: only group
+        # turns are queued, and candidates are PII-filtered again at save.
+        if not str(scope or '').startswith('group'):
+            return
         user = str(user_text or '').strip()
         reply = str(reply_text or '').strip()
         if not user or not reply:
             return
         if len(user) < 8 and len(reply) < 20:
             return
-        kind = 'group' if str(scope or '').startswith('group') else 'private'
+        kind = 'group'
         self._buffer.append({
             'user_id': int(user_id), 'user': user[:1000],
             'reply': reply[:1500], 'scope': kind,
@@ -213,7 +242,7 @@ class LearningService:
             fresh = []
             for candidate in candidates:
                 text = _clean(candidate)
-                if not text:
+                if not text or _contains_private_info(text):
                     continue
                 if any(_similar(text, known) for known in existing + fresh):
                     continue

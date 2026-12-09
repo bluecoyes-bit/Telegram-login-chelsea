@@ -204,66 +204,100 @@ class ScheduleService:
         for entry in await self.db.list_scheduled():
             if not entry.get('enabled', True):
                 continue
-            if (int(entry.get('hour') or 0) != now.hour
-                    or int(entry.get('minute') or 0) != now.minute):
-                continue
-            run_date = str(entry.get('date') or '')
-            if run_date and run_date != now.date().isoformat():
-                continue
-            key = f"sched:{now.date()}:{now.hour}:{now.minute}:{entry.get('id')}"
-            if (await self.db.get_meta(key)) == '1':
-                continue
-            await self.db.set_meta(key, '1')
-            groups = await self.groups.list_groups()
+            try:
+                sent += await self._run_entry(entry, now)
+            except Exception:
+                # One broken entry must never stop the others from firing.
+                logger.warning('Scheduled entry %s failed',
+                               entry.get('id'), exc_info=True)
+        return sent
+
+    async def _run_entry(self, entry: dict, now: datetime) -> int:
+        # Interpret the entry in its own timezone (default: server local).
+        tz = None
+        zone_name = str(entry.get('timezone') or '')
+        if zone_name:
+            try:
+                from zoneinfo import ZoneInfo
+                tz = ZoneInfo(zone_name)
+            except Exception:
+                logger.warning('Invalid schedule timezone %r, using server time',
+                               zone_name)
+        moment = now.astimezone(tz) if tz is not None else now
+        hour = int(entry.get('hour') or 0)
+        minute = int(entry.get('minute') or 0)
+        scheduled = moment.replace(hour=hour, minute=minute, second=0,
+                                   microsecond=0)
+        run_date = str(entry.get('date') or '')
+        if run_date:
+            try:
+                run_day = datetime.strptime(run_date, '%Y-%m-%d').date()
+            except ValueError:
+                return 0
+            scheduled = datetime.combine(run_day, scheduled.timetz().replace(tzinfo=None))
+            if tz is not None:
+                scheduled = scheduled.replace(tzinfo=tz)
+        if scheduled.tzinfo is None and moment.tzinfo is not None:
+            scheduled = scheduled.replace(tzinfo=moment.tzinfo)
+        delta = (moment - scheduled).total_seconds()
+        # Daily entries fire within a 15-minute catch-up grace window (server
+        # was down at the exact minute); one-time entries within 24h overdue.
+        grace = 86400 if run_date else 900
+        if delta < 0 or delta >= grace:
+            return 0
+        key = (f"sched:{scheduled.date()}:{hour}:{minute}:"
+               f"{entry.get('id')}")
+        if (await self.db.get_meta(key)) == '1':
+            return 0
+        await self.db.set_meta(key, '1')
+        groups = await self.groups.list_groups()
+        targets = [str(g.get('chat_id') or g.get('_id')) for g in groups]
+        selected = [str(x) for x in (entry.get('group_ids') or [])]
+        if selected:
+            targets = [t for t in targets if t in selected]
+        elif entry.get('verified_only', True):
             targets = [str(g.get('chat_id') or g.get('_id'))
-                       for g in groups]
-            selected = [str(x) for x in (entry.get('group_ids') or [])]
-            if selected:
-                targets = [t for t in targets if t in selected]
-            elif entry.get('verified_only', True):
-                targets = [str(g.get('chat_id') or g.get('_id'))
-                           for g in groups if g.get('status') == 'verified']
-            kind = str(entry.get('kind') or 'text').casefold()
-            if kind not in MEDIA_METHODS:
-                kind = 'text'
-            entry_sent = 0
-            for chat_id in targets:
+                       for g in groups if g.get('status') == 'verified']
+        kind = str(entry.get('kind') or 'text').casefold()
+        if kind not in MEDIA_METHODS:
+            kind = 'text'
+        entry_sent = 0
+        for chat_id in targets:
+            try:
                 settings = await self.groups.effective_settings(chat_id)
                 if settings.get('bot_muted'):
                     continue
-                try:
-                    method = getattr(self.bot, MEDIA_METHODS[kind])
-                    kwargs = {'chat_id': int(chat_id)}
-                    text = str(entry.get('text') or '')
-                    if kind == 'text':
-                        kwargs['text'] = text
-                    else:
-                        kwargs[kind] = entry.get('media')
-                        if text:
-                            kwargs['caption'] = text[:1024]
-                    message = await method(**kwargs)
-                    entry_sent += 1
-                    sent += 1
-                    delete_after = float(entry.get('delete_after_seconds') or 0)
-                    message_id = getattr(message, 'message_id', None)
-                    if delete_after > 0 and message_id:
-                        asyncio.create_task(self._delete_later(
-                            chat_id, message_id, delete_after))
-                except Exception:
-                    logger.debug('Could not send scheduled message to %s',
-                                 chat_id, exc_info=True)
-            if entry.get('notify_admin') and self.admin_id and entry_sent:
-                try:
-                    await self.bot.send_message(
-                        chat_id=int(self.admin_id),
-                        text=(f"Scheduled message sent to {entry_sent} group(s): "
-                              f"{str(entry.get('text') or '')[:200]}"))
-                except Exception:
-                    logger.debug('Could not notify admin about scheduled message',
-                                 exc_info=True)
-            if run_date:
-                await self.db.save_scheduled({**entry, 'enabled': False})
-        return sent
+                method = getattr(self.bot, MEDIA_METHODS[kind])
+                kwargs = {'chat_id': int(chat_id)}
+                text = str(entry.get('text') or '')
+                if kind == 'text':
+                    kwargs['text'] = text
+                else:
+                    kwargs[kind] = entry.get('media')
+                    if text:
+                        kwargs['caption'] = text[:1024]
+                message = await method(**kwargs)
+                entry_sent += 1
+                delete_after = float(entry.get('delete_after_seconds') or 0)
+                message_id = getattr(message, 'message_id', None)
+                if delete_after > 0 and message_id:
+                    asyncio.create_task(self._delete_later(
+                        chat_id, message_id, delete_after))
+            except Exception:
+                logger.debug('Could not send scheduled message to %s',
+                             chat_id, exc_info=True)
+        if entry.get('notify_admin') and self.admin_id and entry_sent:
+            try:
+                await self.bot.send_message(
+                    chat_id=int(self.admin_id),
+                    text=(f"Scheduled message sent to {entry_sent} group(s): "
+                          f"{str(entry.get('text') or '')[:200]}"))
+            except Exception:
+                logger.debug('Could not notify admin about scheduled message',
+                             exc_info=True)
+        if run_date:
+            await self.db.save_scheduled({**entry, 'enabled': False})
+        return entry_sent
 
 
 def new_schedule_id() -> str:
