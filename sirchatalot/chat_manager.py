@@ -92,7 +92,8 @@ class ChatManager:
             text += '\n# You have vision capabilities enabled'
         if spec.tools:
             text += '\n# You have function calling (tools) enabled'
-            if self.web_search is not None:
+            if self.web_search is not None and \
+                    'web_search' not in await self.db.get_disabled_tools(user_id):
                 text += ('\n# Tool guidance\nUse web_search for requests about current, live, '
                          'or time-sensitive information and when the user asks to search '
                          'the web. Use semantic_search only for information likely to be '

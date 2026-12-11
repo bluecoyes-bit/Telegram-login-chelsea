@@ -347,7 +347,11 @@ class Database:
                                 username: str | None) -> None:
         await self.collection('users').update_one(
             {'_id': user_id},
-            {'$set': {'full_name': full_name, 'username': username}}, upsert=True)
+            {'$set': {'full_name': full_name, 'username': username},
+             # Brand-new users start with web search OFF until it is
+             # explicitly enabled (via /tools or the dashboard). Existing
+             # documents are untouched ($setOnInsert only fires on insert).
+             '$setOnInsert': {'disabled_tools': ['web_search']}}, upsert=True)
 
     @guard((None, None))
     async def get_user_identity(self, user_id: int) -> tuple[str | None, str | None]:
@@ -357,7 +361,15 @@ class Database:
     @guard(set())
     async def get_disabled_tools(self, user_id: int) -> set[str]:
         doc = await self.collection('users').find_one({'_id': user_id})
-        disabled = doc.get('disabled_tools', []) if doc else []
+        if doc is None:
+            # No user document yet: web search defaults OFF for new users
+            # until it is explicitly enabled somewhere.
+            return {'web_search'}
+        if 'disabled_tools' not in doc:
+            # Legacy user created before the default-off policy: keep their
+            # existing (enabled) behaviour until they toggle it themselves.
+            return set()
+        disabled = doc.get('disabled_tools', [])
         try:
             return set(json.loads(disabled) if isinstance(disabled, str) else disabled)
         except (TypeError, ValueError):

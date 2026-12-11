@@ -155,7 +155,8 @@ async def test_user_profile_roundtrip(mongo):
     assert await db.get_selected_model(7) is None
     assert await db.get_style(7) is None
     assert await db.get_user_identity(7) == (None, None)
-    assert await db.get_disabled_tools(7) == set()
+    # brand-new users default to web search OFF until explicitly enabled
+    assert await db.get_disabled_tools(7) == {'web_search'}
     await db.set_selected_model(7, 'backup')
     await db.set_style(7, 'Knight')
     await db.set_user_identity(7, 'Alice', 'alice_tg')

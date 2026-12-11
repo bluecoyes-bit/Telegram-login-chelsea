@@ -15,6 +15,20 @@ async def test_history_roundtrip(db):
     assert await db.delete_history(1) is False
 
 
+async def test_new_user_web_search_defaults_off(db):
+    # no user document yet: web search is off by default
+    assert await db.get_disabled_tools(4242) == {'web_search'}
+    # first sight of the user seeds the same default on the new document
+    await db.set_user_identity(4242, 'New Person', 'newperson')
+    assert await db.get_disabled_tools(4242) == {'web_search'}
+    # explicitly enabling persists as an explicit empty disabled set
+    await db.set_disabled_tools(4242, set())
+    assert await db.get_disabled_tools(4242) == set()
+    # legacy documents without the field keep their previous behaviour
+    await db.collection('users').insert_one({'_id': 7777, 'full_name': 'Legacy'})
+    assert await db.get_disabled_tools(7777) == set()
+
+
 async def test_stats_accumulate(db):
     await db.add_stats(1, messages_sent=1, prompt_tokens=10, cost_usd=0.1)
     await db.add_stats(1, messages_sent=1, completion_tokens=5, cost_usd=0.2)
