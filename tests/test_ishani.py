@@ -1405,6 +1405,13 @@ def test_prompt_setup_has_complete_example_and_sliders():
                    'data-action="telegram-tab"', 'id="tgUserList"',
                    'id="bcAudience"', 'Mass broadcast'):
         assert marker in html
+    # Groups/Access/All Users are merged into the Telegram page, not separate
+    # nav entries any more; the broadcast form lives only in the Broadcast tab
+    for gone in ('data-section="groups"', 'data-section="access"',
+                 'data-section="users"'):
+        assert gone not in html
+    assert html.count('function broadcastFormHtml') == 1
+    assert "name==='telegram'" in html
 
 
 def test_websearch_command_in_command_specs():
