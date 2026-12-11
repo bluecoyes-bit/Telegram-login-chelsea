@@ -494,6 +494,27 @@ class DashboardServer:
         await self.db.add_stats(int(uid), messages_sent=1)
         return self._ok(sent=True, filename=filename if isinstance(attachment, dict) else None)
 
+    async def user_delete(self, request):
+        '''Delete a user entirely: profile, history, memories and files.'''
+        uid = request.match_info['uid']
+        if not uid.isdigit() or int(uid) <= 0:
+            return self._fail('Invalid user id')
+        user_id = int(uid)
+        await self.db.collection('users').delete_one({'_id': user_id})
+        await self.db.collection('stats').delete_one({'_id': user_id})
+        await self.db.delete_history(user_id)
+        await self.db.clear_memories(user_id)
+        services = self._services()
+        if services is not None and getattr(services, 'files_rag', None) is not None:
+            for entry in await self.db.list_files(str(user_id)):
+                try:
+                    await services.files_rag.remove_file(
+                        str(user_id), entry['filename'])
+                except Exception:
+                    logger.debug('Could not remove file while deleting user',
+                                 exc_info=True)
+        return self._ok(deleted=True)
+
     async def user_delete_history(self, request):
         uid = request.match_info['uid']
         if not uid.isdigit() or int(uid) <= 0:
@@ -2232,6 +2253,7 @@ class DashboardServer:
             ('GET', '/api/users/{uid}', self.user_detail),
             ('GET', '/api/users/{uid}/files/{filename}', self.user_file),
             ('POST', '/api/users/{uid}/message', self.user_message),
+            ('DELETE', '/api/users/{uid}', self.user_delete),
             ('DELETE', '/api/users/{uid}/history', self.user_delete_history),
             ('GET', '/api/users/{uid}/memories', self.user_memories),
             ('POST', '/api/users/{uid}/memories', self.user_memories),

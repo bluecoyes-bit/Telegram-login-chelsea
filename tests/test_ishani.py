@@ -1379,7 +1379,8 @@ def test_prompt_setup_has_complete_example_and_sliders():
                    'data-action="training-export"', '/api/training/examples',
                    'id="trUser"', 'data-action="rag-text-save"',
                    'data-action="rag-text-edit"', '/api/rag/text',
-                   'id="ragText"'):
+                   'id="ragText"', 'data-action="user-menu"',
+                   'data-action="user-delete"', 'class="user-menu hidden"'):
         assert marker in html
 
 

@@ -67,6 +67,12 @@ body.users-hidden .users{width:0;opacity:0;margin-right:-12px;visibility:hidden;
 .avatar{width:42px;height:42px;flex:none;border-radius:15px;display:grid;place-items:center;font-weight:700;font-size:14px;color:#fff;box-shadow:inset 0 1px 0 rgba(255,255,255,.3)}
 .user .name{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .user .meta{font-size:12px;color:var(--m);white-space:nowrap;margin:0}
+.user{position:relative}
+.user-menu{position:absolute;right:8px;top:calc(100% - 2px);z-index:30;min-width:190px;padding:6px;border-radius:16px;background:rgba(24,28,42,.97);border:var(--hair);box-shadow:var(--sh)}
+.user-menu.hidden{display:none!important}
+.user-menu button{display:flex;width:100%;text-align:left;padding:9px 12px;border-radius:11px;font-size:13px;color:var(--t)}
+.user-menu button:hover{background:rgba(255,255,255,.08)}
+.user-menu button.danger{color:var(--bad)}
 .user>.meta{margin-left:auto;align-self:flex-start;padding-top:2px}
 .online{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--ok);margin-left:6px;vertical-align:middle}
 .command{padding:11px 12px;border-radius:14px;color:var(--m);font-size:13px}
@@ -364,6 +370,13 @@ async function refreshUsers(){
         <div class="avatar" style="background:${['linear-gradient(135deg,#8b9bff,#5b6cf0)','linear-gradient(135deg,#5eead4,#2f9e9a)','linear-gradient(135deg,#fbbf8a,#e2776a)','linear-gradient(135deg,#c4a7ff,#7f5be0)','linear-gradient(135deg,#a8d8ff,#5b8fd6)'][Number(u.id)%5]}">${esc((u.name||'?').slice(0,2).toUpperCase())}</div>
         <div style="min-width:0"><div class="name">${esc(u.name)}<span class="online"></span></div><div class="meta">${esc(u.username||'id '+u.id)} · ${u.messages} msg</div></div>
         <div class="meta">${esc(u.last_activity?String(u.last_activity).slice(5,16):'—')}</div>
+        <button type="button" class="iconbtn" style="width:30px;height:30px;flex:none" data-action="user-menu" title="Manage user" aria-label="Manage user"><svg class="i" viewBox="0 0 24 24"><use href="#i-more"/></svg></button>
+        <div class="user-menu hidden">
+          <button type="button" data-action="user-view" data-uid="${esc(u.id)}">View conversation</button>
+          <button type="button" data-action="user-clear" data-uid="${esc(u.id)}">Clear chat history</button>
+          <button type="button" data-action="user-memory-clear" data-uid="${esc(u.id)}">Clear memories</button>
+          <button type="button" class="danger" data-action="user-delete" data-uid="${esc(u.id)}">Delete user</button>
+        </div>
       </div>`).join('') : '<div class="empty">No users found</div>');
   }catch(e){ $('#userList').innerHTML='<div class="empty">'+esc(e.message)+'</div>'; }
 }
@@ -496,6 +509,7 @@ async function showUsers(){
   if(selectedUser) await loadUserDetail(selectedUser);
 }
 async function loadUserDetail(uid){
+  if(!$('#userDetail')) return;
   try{
     const d=await api('/api/users/'+encodeURIComponent(uid));
     const u=d.user;
@@ -1302,7 +1316,18 @@ async function loadSection(name){ section=name; $$('.nav-item').forEach(n=>n.cla
 document.addEventListener('click', async (ev)=>{
   if(ev.target.closest('input,textarea,select,label')) return;
   const nav=ev.target.closest('.nav-item'); if(nav){ document.body.classList.add('drawer-open'); if(innerWidth<=820) document.body.classList.remove('rail-open'); await loadSection(nav.dataset.section); return; }
-  const user=ev.target.closest('[data-user]'); if(user){
+  const menuBtn=ev.target.closest('[data-action="user-menu"]');
+  if(menuBtn){
+    const row=menuBtn.closest('.user'), menu=row?row.querySelector('.user-menu'):null;
+    const opening=!!(menu&&menu.classList.contains('hidden'));
+    $$('.user-menu').forEach(m=>m.classList.add('hidden'));
+    if(opening&&menu) menu.classList.remove('hidden');
+    return;
+  }
+  if(!ev.target.closest('.user-menu')) $$('.user-menu').forEach(m=>m.classList.add('hidden'));
+  const user=ev.target.closest('[data-user]');
+  const actInMenu=ev.target.closest('.user-menu [data-action]');
+  if(user&&!actInMenu){
     const uid=user.dataset.user;
     selectedUser=uid==='0'?null:uid;
     document.body.classList.remove('drawer-open');
@@ -1326,6 +1351,11 @@ document.addEventListener('click', async (ev)=>{
     if(a==='chat-retry'){ const d=await post('/api/chat/retry'); toast(d.found?'Answer regenerated':'Nothing to retry',!d.found); await refreshChat(); return; }
     if(a==='chat-undo'){ const d=await post('/api/chat/undo'); toast(d.undone?'Last exchange removed':'Nothing to undo',!d.undone); await refreshChat(); return; }
     if(a==='user-clear'){ await del('/api/users/'+act.dataset.uid+'/history'); toast('History deleted'); await loadSection('users'); await refreshUsers(); return; }
+    if(a==='user-view'){ const row=act.closest('.user'); if(row) row.click(); return; }
+    if(a==='user-delete'){ if(!confirm('Delete this user and all their history, memories and files?')) return;
+      await del('/api/users/'+encodeURIComponent(act.dataset.uid));
+      if(selectedUser===act.dataset.uid){ selectedUser=null; await refreshChat(); }
+      toast('User deleted'); await refreshUsers(); return; }
     if(a==='user-memory-add'){ const text=$('#userMemNew').value.trim(); if(!text) return;
       await post('/api/users/'+encodeURIComponent(act.dataset.uid)+'/memories',{content:text}); toast('Memory saved'); await loadUserDetail(act.dataset.uid); return; }
     if(a==='user-memory-save'){ const input=$('#umem_'+act.dataset.id); const text=input?input.value.trim():''; if(!text) return;

@@ -727,6 +727,30 @@ async def test_rag_text_insert_read_and_update(client, dashboard):
     assert status == 400
 
 
+async def test_delete_user_removes_profile_history_and_memories(client, dashboard):
+    server, db, _ = dashboard
+    await db.set_user_identity(555001, 'Delete Me', 'delme')
+    await db.save_history(555001, [{'role': 'user', 'content': 'secret chat'}])
+    await db.add_memory(555001, 'likes tea', 10)
+    await db.add_stats(555001, messages_sent=3)
+    await db.set_user_identity(555002, 'Keep Me', 'keepme')
+    await db.save_history(555002, [{'role': 'user', 'content': 'keep this'}])
+
+    response = await client.delete('/api/users/555001', headers=headers())
+    assert response.status == 200
+    assert (await response.json())['deleted'] is True
+    assert await db.get_user_identity(555001) == (None, None)
+    assert await db.get_history(555001) is None
+    assert await db.list_memories(555001) == []
+    assert await db.get_stats(555001) is None
+    # the other user is untouched
+    assert await db.get_history(555002) == [{'role': 'user', 'content': 'keep this'}]
+    # the reserved dashboard actor and malformed ids cannot be deleted
+    for bad_uid in ('-999', 'abc'):
+        response = await client.delete(f'/api/users/{bad_uid}', headers=headers())
+        assert response.status == 400
+
+
 async def test_settings_persist_in_database(client, dashboard):
     _, db, cfg = dashboard
     _, data = await jpost(client, '/api/behaviour', {
