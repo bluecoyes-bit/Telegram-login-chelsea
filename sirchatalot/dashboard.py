@@ -1742,7 +1742,8 @@ class DashboardServer:
             return self._ok(schedules=await self.db.list_scheduled())
         body = await self._json(request)
         text = str(body.get('text') or '').strip()
-        if not text:
+        ai_prompt_early = str(body.get('ai_prompt') or '').strip()
+        if not text and not ai_prompt_early:
             return self._fail('Message text is required')
         try:
             hour = int(body.get('hour'))
@@ -1892,6 +1893,189 @@ class DashboardServer:
                             ensure_ascii=False) for doc in docs]
         return self._ok(content=''.join(line + chr(10) for line in lines),
                         count=len(lines))
+
+    # ---- AI group operator: plan (preview) then apply approved actions ----
+
+    def _clean_ai_actions(self, raw_actions) -> tuple[list, int]:
+        clean, dropped = [], 0
+        for item in (raw_actions or [])[:10]:
+            if not isinstance(item, dict):
+                dropped += 1
+                continue
+            kind = str(item.get('action') or '').casefold()
+            text = str(item.get('text') or '').strip()[:4000]
+            media_kind = str(item.get('kind') or 'text').casefold()
+            if media_kind not in MEDIA_METHODS:
+                media_kind = 'text'
+            media = str(item.get('media') or '')[:2000]
+            if kind == 'post_message' and text:
+                clean.append({'action': kind, 'text': text, 'kind': media_kind,
+                              'media': media})
+            elif kind == 'broadcast_groups' and text:
+                clean.append({'action': kind, 'text': text, 'kind': media_kind,
+                              'media': media})
+            elif kind == 'schedule_post' and (text or str(item.get('ai_prompt') or '').strip()):
+                try:
+                    hour = int(item.get('hour'))
+                    minute = int(item.get('minute', 0))
+                except (TypeError, ValueError):
+                    dropped += 1
+                    continue
+                if not (0 <= hour <= 23 and 0 <= minute <= 59):
+                    dropped += 1
+                    continue
+                clean.append({
+                    'action': kind, 'text': text, 'kind': media_kind,
+                    'media': media, 'hour': hour, 'minute': minute,
+                    'date': str(item.get('date') or '')[:20],
+                    'timezone': str(item.get('timezone') or '')[:60],
+                    'ai_prompt': str(item.get('ai_prompt') or '').strip()[:500],
+                })
+            elif kind == 'set_setting' and str(item.get('key') or '') in DEFAULT_GROUP_SETTINGS \
+                    and 'value' in item:
+                clean.append({'action': kind, 'key': str(item['key']),
+                              'value': item['value']})
+            else:
+                dropped += 1
+        return clean, dropped
+
+    async def telegram_ai_plan(self, request):
+        '''Ask the model for an action plan for one group. Executes nothing.'''
+        body = await self._json(request)
+        instruction = str(body.get('instruction') or '').strip()
+        chat_id = str(body.get('chat_id') or '').strip()
+        if not instruction or not chat_id:
+            return self._fail('instruction and chat_id are required')
+        actor, allowed, error = await self._group_actor_scope(body)
+        if error:
+            return self._fail(error)
+        if chat_id not in allowed:
+            return self._fail('Group outside your scope')
+        services = self._services()
+        if services is None or getattr(services, 'registry', None) is None:
+            return self._fail('Model services are not ready', 503)
+        store = self._group_store()
+        record = await store.get_group(chat_id) or {}
+        settings = await store.effective_settings(chat_id)
+        try:
+            history = await self.db.get_history(int(chat_id), f'group:{chat_id}') or []
+        except (TypeError, ValueError):
+            history = []
+        recent = []
+        for message in history[-8:]:
+            if message.get('role') in ('user', 'assistant'):
+                recent.append(f"{message.get('role')}: {_message_text(message)[:200]}")
+        context = (
+            f"Group: {record.get('title') or chat_id} ({chat_id})\n"
+            f"Owners: {record.get('owner_ids') or []}\n"
+            f"Effective settings: {json.dumps(settings, ensure_ascii=False)[:1500]}\n"
+            f"Recent messages:\n" + '\n'.join(recent))
+        system = (
+            'You plan Telegram group-management actions for the operator. Return '
+            'only a JSON object {"summary": str, "actions": [...]} and nothing '
+            'else. Allowed actions only: '
+            '{"action":"post_message","text":str,"kind":"text|photo|video|document","media":file_id_or_url}, '
+            '{"action":"broadcast_groups","text":str,"kind":...,"media":...}, '
+            '{"action":"schedule_post","text":str,"ai_prompt":str,"hour":int,"minute":int,"date":"YYYY-MM-DD or empty","timezone":str,"kind":...,"media":...}, '
+            '{"action":"set_setting","key":one of ' + json.dumps(list(DEFAULT_GROUP_SETTINGS)) + ',"value":...}. '
+            'Do not invent bans/kicks/deletes. Keep at most 5 actions. '
+            'Write user-facing text in the language the instruction uses.')
+        try:
+            result, _ = await services.registry.complete(
+                ADMIN_CHAT_USER_ID,
+                [{'role': 'system', 'content': system},
+                 {'role': 'user',
+                  'content': f'Instruction: {instruction}\n\nGroup context:\n{context}'}],
+                primary=await services.registry.engine_for_user(ADMIN_CHAT_USER_ID),
+                max_tokens=1200)
+        except Exception as exc:
+            return self._fail(f'Model planning failed: {type(exc).__name__}', 502)
+        raw = result.message.get('content') or ''
+        if isinstance(raw, list):
+            raw = ''.join(str(part.get('text') or '') if isinstance(part, dict)
+                          else str(part) for part in raw)
+        raw = str(raw).strip()
+        if raw.startswith('```'):
+            raw = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw, flags=re.IGNORECASE).strip()
+        try:
+            plan = json.loads(raw)
+        except (json.JSONDecodeError, ValueError):
+            start = raw.find('{')
+            if start < 0:
+                return self._fail('Could not generate a valid plan', 502)
+            try:
+                plan, _ = json.JSONDecoder().raw_decode(raw[start:])
+            except (json.JSONDecodeError, ValueError):
+                return self._fail('Could not generate a valid plan', 502)
+        if not isinstance(plan, dict):
+            return self._fail('Could not generate a valid plan', 502)
+        actions, dropped = self._clean_ai_actions(plan.get('actions'))
+        return self._ok(summary=str(plan.get('summary') or '')[:500],
+                        actions=actions, dropped=dropped, chat_id=chat_id)
+
+    async def telegram_ai_apply(self, request):
+        '''Execute operator-approved actions through the existing services.'''
+        body = await self._json(request)
+        chat_id = str(body.get('chat_id') or '').strip()
+        actions = body.get('actions')
+        if not chat_id or not isinstance(actions, list) or not actions:
+            return self._fail('chat_id and non-empty actions are required')
+        actor, allowed, error = await self._group_actor_scope(body)
+        if error:
+            return self._fail(error)
+        if chat_id not in allowed:
+            return self._fail('Group outside your scope')
+        actions, _ = self._clean_ai_actions(actions)
+        bot = getattr(self.application, 'bot', None)
+        store = self._group_store()
+        results = []
+        for action in actions:
+            kind = action['action']
+            item = {'action': kind, 'ok': False}
+            try:
+                if kind == 'post_message':
+                    if bot is None:
+                        raise RuntimeError('Telegram bot is not available')
+                    method = getattr(bot, MEDIA_METHODS[action['kind']])
+                    kwargs = {'chat_id': int(chat_id)}
+                    if action['kind'] == 'text':
+                        kwargs['text'] = action['text']
+                    else:
+                        kwargs[action['kind']] = action['media'] or None
+                        if action['text']:
+                            kwargs['caption'] = action['text'][:1024]
+                    message = await method(**kwargs)
+                    item['message_id'] = getattr(message, 'message_id', None)
+                elif kind == 'broadcast_groups':
+                    sent = await self._broadcast_service().send(
+                        actor_id=actor, kind=action['kind'], text=action['text'],
+                        group_ids=[chat_id], audience='groups',
+                        media=action['media'] or None)
+                    item.update(sent=sent.get('sent', 0),
+                                failed=sent.get('failed', 0))
+                    if not sent.get('sent'):
+                        raise RuntimeError(sent.get('error') or 'Broadcast not delivered')
+                elif kind == 'schedule_post':
+                    await self.db.save_scheduled({
+                        'id': new_schedule_id(), 'hour': action['hour'],
+                        'minute': action['minute'], 'date': action['date'],
+                        'kind': action['kind'], 'media': action['media'],
+                        'timezone': action['timezone'],
+                        'ai_prompt': action['ai_prompt'],
+                        'text': action['text'], 'group_ids': [chat_id],
+                        'verified_only': False, 'enabled': True,
+                        'delete_after_seconds': 0, 'notify_admin': False,
+                    })
+                elif kind == 'set_setting':
+                    await store.update_settings(chat_id, {action['key']: action['value']})
+                item['ok'] = True
+            except Exception as exc:
+                item['error'] = f'{type(exc).__name__}: {exc}'[:300]
+            results.append(item)
+        return self._ok(results=results,
+                        applied=sum(1 for r in results if r['ok']),
+                        failed=sum(1 for r in results if not r['ok']),
+                        chat_id=chat_id)
 
     # ---- group member / message management ----
 
@@ -2286,12 +2470,28 @@ class DashboardServer:
         return web.Response(text=text, content_type='text/html',
                             headers={'Cache-Control': 'no-store'})
 
+    async def telegram_page(self, request):
+        return await self._serve_page('telegram.html')
+
+    async def behaviour_page(self, request):
+        return await self._serve_page('behaviour.html')
+
+    async def _serve_page(self, name: str):
+        try:
+            text = (Path(self.path).parent / name).read_text(encoding='utf-8')
+        except OSError:
+            return web.Response(text=f'{name} not found', status=404)
+        return web.Response(text=text, content_type='text/html',
+                            headers={'Cache-Control': 'no-store'})
+
     # ---- lifecycle / routing ----
 
     def _app(self) -> web.Application:
         app = web.Application()
         app.router.add_get('/', self.index)
         app.router.add_get('/dashboard.html', self.index)
+        app.router.add_get('/telegram.html', self.telegram_page)
+        app.router.add_get('/behaviour.html', self.behaviour_page)
         app.router.add_get('/health', self.health)
 
         def route(method, path, handler):
@@ -2383,6 +2583,8 @@ class DashboardServer:
             ('GET', '/api/training/settings', self.training_settings),
             ('POST', '/api/training/settings', self.training_settings),
             ('GET', '/api/training/export', self.training_export),
+            ('POST', '/api/telegram/ai-plan', self.telegram_ai_plan),
+            ('POST', '/api/telegram/ai-apply', self.telegram_ai_apply),
             ('POST', '/api/web-search', self.web_search),
             ('GET', '/api/web-search-history', self.web_search_history),
             ('GET', '/api/telegram', self.telegram),

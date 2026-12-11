@@ -305,6 +305,42 @@ async def test_telegram_token_masked_and_broadcast_generate(client, dashboard):
     assert generated['image_token'] == ''
 
 
+async def test_telegram_ai_plan_and_apply(client, dashboard):
+    server, db, _ = dashboard
+    await jpost(client, '/api/groups',
+                {'chat_id': '-100', 'title': 'Plan Group'}, headers=headers())
+    engine = server._services().registry.engines['primary']
+    engine.script.insert(0, text_result(json.dumps({
+        'summary': 'Enable flood, schedule daily hello, post greeting.',
+        'actions': [
+            {'action': 'set_setting', 'key': 'flood_enabled', 'value': True},
+            {'action': 'schedule_post', 'hour': 9, 'minute': 0, 'text': 'Daily hello'},
+            {'action': 'ban_user', 'user_id': 5},
+            {'action': 'post_message', 'text': 'Hello group'},
+        ]})))
+    status, plan = await jpost(client, '/api/telegram/ai-plan', {
+        'chat_id': '-100', 'instruction': 'Enable flood protection and post daily hello'},
+        headers=headers())
+    assert status == 200
+    assert [a['action'] for a in plan['actions']] == [
+        'set_setting', 'schedule_post', 'post_message']
+    assert plan['dropped'] == 1
+
+    status, applied = await jpost(client, '/api/telegram/ai-apply', {
+        'chat_id': '-100', 'actions': plan['actions']}, headers=headers())
+    assert status == 200
+    by_action = {r['action']: r for r in applied['results']}
+    assert by_action['set_setting']['ok'] is True
+    assert by_action['schedule_post']['ok'] is True
+    # the fake bot has no send_message: failure is reported, never faked
+    assert by_action['post_message']['ok'] is False
+    assert by_action['post_message']['error']
+    _, detail = await jget(client, '/api/groups/-100', headers=headers())
+    assert detail['settings']['flood_enabled'] is True
+    _, schedules = await jget(client, '/api/schedule', headers=headers())
+    assert any(s['text'] == 'Daily hello' for s in schedules['schedules'])
+
+
 async def test_prompt_preview_groups_and_auto_learn(client, dashboard, monkeypatch):
     server, db, _ = dashboard
     service = server._services()

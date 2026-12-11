@@ -646,6 +646,29 @@ async def test_user_memory_endpoints(api):
 # ---- broadcasts / scheduled messages ----
 
 
+def test_dedicated_telegram_and_behaviour_pages():
+    '''Telegram Control Center and Behaviour are standalone pages.'''
+    with open('telegram.html', 'r', encoding='utf-8') as f:
+        telegram = f.read()
+    for marker in ('Telegram Control Center', 'id="statsBox"',
+                   'data-action="ai-plan"', 'data-action="ai-apply"',
+                   'id="bcGroupChecks"', 'data-action="bc-ai-generate"',
+                   '/api/telegram/ai-plan'):
+        assert marker in telegram
+    with open('behaviour.html', 'r', encoding='utf-8') as f:
+        behaviour = f.read()
+    for marker in ('1 · Master prompt', 'id="promptConfigInput"',
+                   'data-action="prompt-generate"', 'SAVE IDENTITY & LANGUAGE'):
+        assert marker in behaviour
+    # the redundant first-DM control is gone from both behaviour surfaces
+    assert 'id="pcWelcome"' not in behaviour
+    with open('dashboard.html', 'r', encoding='utf-8') as f:
+        dashboard = f.read()
+    assert 'id="pcWelcome"' not in dashboard
+    assert "window.open('/telegram.html'" in dashboard
+    assert "window.open('/behaviour.html'" in dashboard
+
+
 async def test_broadcast_scope_and_log(api):
     await api.post('/api/groups', json={'chat_id': '-100', 'title': 'A'})
     await api.post('/api/groups', json={'chat_id': '-200', 'title': 'B'})
@@ -1431,7 +1454,7 @@ def test_prompt_setup_has_complete_example_and_sliders():
                    'data-action="telegram-tab"', 'id="tgUserList"',
                    'id="bcAudience"', 'Mass broadcast', 'id="telegramStats"',
                    'id="bcGroupChecks"', 'data-action="bc-ai-generate"',
-                   '1 · Master prompt', 'First Telegram DM welcome'):
+                   '1 · Master prompt'):
         assert marker in html
     # Groups/Access/All Users are merged into the Telegram page, not separate
     # nav entries any more; the broadcast form lives only in the Broadcast tab

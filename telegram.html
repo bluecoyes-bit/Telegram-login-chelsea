@@ -1,0 +1,609 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>SirChatalot — Telegram Control Center</title>
+<style>
+:root{--bg:#0d1017;--t:#eceef5;--m:#8b92a6;--m2:#5f667a;--acc:#7b8cff;--acc2:#5568ef;--ok:#5fe3a1;--bad:#ff7a7a;
+--glass:linear-gradient(150deg,rgba(255,255,255,.08),rgba(255,255,255,.026));--hair:1px solid rgba(255,255,255,.085);
+--sh:inset 0 1px 0 rgba(255,255,255,.11),0 30px 70px -24px rgba(0,0,0,.65);--font:-apple-system,BlinkMacSystemFont,"SF Pro Text","Inter","Segoe UI",Roboto,system-ui,sans-serif}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:var(--bg);color:var(--t);font:14px/1.45 var(--font);-webkit-font-smoothing:antialiased}
+body::before{content:"";position:fixed;inset:0;z-index:-1;background:radial-gradient(60vw 50vh at 12% 8%,rgba(78,104,148,.42),transparent 70%),radial-gradient(50vw 50vh at 92% 92%,rgba(100,112,240,.24),transparent 70%)}
+.wrap{max-width:1180px;margin:0 auto;padding:20px 18px 60px}
+header.top{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:6px}
+header.top h1{margin:0;font-size:24px;letter-spacing:-.5px}
+header.top .sub{color:var(--m);font-size:13px;margin-top:2px}
+.card{background:var(--glass);border:var(--hair);border-radius:24px;box-shadow:var(--sh);padding:18px 20px;margin-top:16px}
+.seg{display:flex;flex-wrap:wrap;gap:4px;margin:14px 0 4px;padding:4px;border-radius:16px;background:rgba(0,0,0,.28)}
+.seg button{flex:1 1 auto;min-width:96px;height:36px;padding:0 12px;border-radius:12px;color:var(--m);font-weight:600;font-size:13px;white-space:nowrap;background:transparent;border:0;cursor:pointer}
+.seg button.on{background:rgba(255,255,255,.12);color:#fff;box-shadow:0 2px 8px rgba(0,0,0,.25)}
+h3{margin:20px 0 8px;font-size:13px;font-weight:600;color:var(--m)}
+h3:first-child{margin-top:2px}
+input,textarea,select{width:100%;background:rgba(0,0,0,.26);border:0;box-shadow:inset 0 0 0 1px rgba(255,255,255,.08);border-radius:15px;padding:11px 14px;outline:none;color:var(--t);color-scheme:dark;font:inherit}
+input:focus,textarea:focus,select:focus{box-shadow:inset 0 0 0 1.5px var(--acc)}
+textarea{resize:vertical;min-height:64px;line-height:1.55}
+input[type=checkbox]{appearance:none;-webkit-appearance:none;width:42px;height:26px;padding:0;border-radius:99px;background:rgba(255,255,255,.16);box-shadow:none;position:relative;flex:none;cursor:pointer}
+input[type=checkbox]::after{content:"";position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;background:#fff;transition:transform .35s}
+input[type=checkbox]:checked{background:var(--acc2)}
+input[type=checkbox]:checked::after{transform:translateX(16px)}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:38px;padding:0 16px;border-radius:99px;font-weight:600;background:rgba(255,255,255,.09);border:0;color:var(--t);cursor:pointer;font:inherit}
+.btn:hover{background:rgba(255,255,255,.15)}
+.btn.sm{min-height:32px;padding:0 13px;font-size:13px}
+.btn.wide{width:100%;margin-top:10px}
+.btn.red{background:linear-gradient(150deg,#8494ff,#5568ef);color:#fff}
+.btn.red.sm{background:rgba(255,122,122,.13);color:var(--bad)}
+.btn.ghost{background:transparent}
+.btn[disabled]{opacity:.45;cursor:default}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.row>*{min-width:0}
+label.row{padding:8px 10px;border-radius:12px;background:rgba(255,255,255,.03);cursor:pointer;font-size:13px}
+label.row:hover{background:rgba(255,255,255,.06)}
+.field{margin:12px 0}.field>label{display:block;font-size:13px;font-weight:600;margin-bottom:6px;color:var(--m)}
+.hint{font-size:12px;color:var(--m2);margin-top:6px;line-height:1.55}
+.divider{height:1px;background:rgba(255,255,255,.07);margin:20px 0 16px}
+.badge{display:inline-block;padding:3px 10px;border-radius:99px;font-size:11.5px;font-weight:600;background:rgba(255,255,255,.1);white-space:nowrap}
+.badge.lime{background:rgba(95,227,161,.16);color:var(--ok)}.badge.red{background:rgba(255,122,122,.15);color:var(--bad)}
+.list-item{display:flex;gap:10px;align-items:center;justify-content:space-between;padding:12px 14px;margin-bottom:8px;border-radius:18px;background:rgba(255,255,255,.05);word-break:break-word}
+.statgrid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+@media(min-width:700px){.statgrid{grid-template-columns:1fr 1fr 1fr 1fr}}
+.stat{padding:16px;border-radius:20px;background:rgba(255,255,255,.055);box-shadow:inset 0 0 0 1px rgba(255,255,255,.06)}
+.stat b{display:block;font-size:26px;font-weight:700;letter-spacing:-.6px}
+.stat span{font-size:12.5px;color:var(--m)}
+.kv{display:flex;justify-content:space-between;gap:14px;padding:11px 0;border-bottom:1px solid rgba(255,255,255,.06)}
+.kv b{font-weight:500;color:var(--m)}.kv span{text-align:right;word-break:break-word}
+.empty{padding:26px 18px;text-align:center;color:var(--m);font-size:13px}
+.scroll-box{max-height:300px;overflow-y:auto;overscroll-behavior:contain;padding-right:2px}
+.scroll-box::-webkit-scrollbar{width:8px}
+.scroll-box::-webkit-scrollbar-thumb{background:rgba(255,255,255,.16);border-radius:99px}
+.toggle-grid{display:grid;grid-template-columns:1fr;gap:6px;margin:8px 0 12px}
+@media(min-width:640px){.toggle-grid{grid-template-columns:1fr 1fr}}
+.avatar{width:40px;height:40px;border-radius:50%;display:grid;place-items:center;font-weight:700;font-size:13px;color:#fff;flex:none}
+#toast{position:fixed;z-index:80;left:50%;bottom:24px;max-width:min(440px,90vw);padding:12px 20px;border-radius:99px;font-weight:550;background:rgba(40,45,64,.92);border:var(--hair);opacity:0;pointer-events:none;transform:translate(-50%,14px) scale(.96);transition:.25s}
+#toast.show{opacity:1;transform:translate(-50%,0)}
+#toast.bad{color:#ffb4b4}
+code{background:rgba(0,0,0,.35);border-radius:8px;padding:2px 7px;font-size:12px}
+a.back{color:var(--acc);text-decoration:none;font-weight:600;font-size:13px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div style="flex:1;min-width:220px">
+      <h1>Telegram Control Center</h1>
+      <div class="sub">Users, groups, broadcasts, schedules, moderation and bot connection — in one place. <span id="tokenPill" class="badge">Token: …</span></div>
+    </div>
+    <a class="back" href="/dashboard.html">← Back to dashboard</a>
+  </header>
+  <div id="statsBox"><div class="empty">Loading overview…</div></div>
+  <div class="seg" id="tabSeg"></div>
+  <div id="pane"><div class="empty">Loading…</div></div>
+</div>
+<div id="toast"></div>
+<script>
+const $=(s,r=document)=>r.querySelector(s), $$=(s,r=document)=>[...r.querySelectorAll(s)];
+const esc=(v)=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const linesOf=(v)=>String(v||'').split('\n').map(x=>x.trim()).filter(Boolean);
+const kv=(k,v)=>`<div class="kv"><b>${esc(k)}</b><span>${esc(v)}</span></div>`;
+function toast(msg,bad=false){ const t=$('#toast'); t.textContent=msg; t.className='show'+(bad?' bad':''); clearTimeout(toast._h); toast._h=setTimeout(()=>{t.className='';},2600); }
+async function api(path,opts={}){
+  const headers=Object.assign({},opts.headers||{});
+  if(opts.body&&!(opts.body instanceof FormData)) headers['Content-Type']='application/json';
+  let res; try{ res=await fetch(path,Object.assign({},opts,{headers})); }catch(e){ throw new Error('Cannot reach the bot server'); }
+  let data; try{ data=await res.json(); }catch(e){ throw new Error('Invalid server response'); }
+  if(!res.ok||data.ok===false) throw new Error(data.error||('HTTP '+res.status));
+  return data;
+}
+const post=(path,body={})=>api(path,{method:'POST',body:JSON.stringify(body)});
+const del=(path,body)=>api(path,{method:'DELETE',body:body?JSON.stringify(body):undefined,headers:body?{'Content-Type':'application/json'}:{}});
+const field=(label,inner,hint)=>{ const m=String(inner).match(/\bid="([^"]+)"/); const f=m?` for="${m[1]}"`:''; return `<div class="field"><label${f}>${esc(label)}</label>${inner}${hint?'<div class="hint">'+esc(hint)+'</div>':''}</div>`; };
+const boolRows=(prefix,src,keys)=>'<div class="toggle-grid">'+keys.map(k=>`<label class="row"><input type="checkbox" id="${prefix}${k}" ${src&&src[k]?'checked':''}> ${esc(k.replaceAll('_',' '))}</label>`).join('')+'</div>';
+const GROUP_KEYS=['bot_muted','links_allowed','link_removal','abuse_removal','fraud_removal','bot_removal','flood_enabled'];
+
+/* ---------- state ---------- */
+let currentTab='overview', allUsers=[], allGroups=[], tgSettings=null, tgAdminIds=[];
+let selectedChat=null, aiPlan=null;
+
+/* ---------- overview ---------- */
+async function loadOverview(){
+  const box=$('#statsBox'); if(!box) return;
+  api('/api/telegram').then(t=>{ const pill=$('#tokenPill'); if(pill) pill.textContent=t.token_configured?('Token saved'+(t.token_masked?' '+t.token_masked:'')+(t.bot_username?' · @'+t.bot_username:'')):'Token not configured'; }).catch(()=>{});
+  try{
+    const [uR,gR,bR]=await Promise.allSettled([api('/api/users'),api('/api/groups'),api('/api/broadcasts')]);
+    const users=uR.status==='fulfilled'?(uR.value.users||[]):[];
+    const groups=gR.status==='fulfilled'?(gR.value.groups||[]):[];
+    const history=bR.status==='fulfilled'?(bR.value.history||[]):[];
+    allUsers=users; allGroups=groups;
+    const now=Date.now(), week=7*864e5;
+    const active=users.filter(u=>u.last_activity&&(now-new Date(u.last_activity).getTime())<week).length;
+    const verified=groups.filter(g=>g.status==='verified').length;
+    const perDay=Array(7).fill(0);
+    for(const u of users){ if(!u.last_activity) continue; const d=Math.floor((now-new Date(u.last_activity).getTime())/864e5); if(d>=0&&d<7) perDay[6-d]++; }
+    const maxDay=Math.max(1,...perDay);
+    const modes={all:0,mentions:0};
+    for(const g of groups) modes[g.settings?.group_mode==='all'?'all':'mentions']++;
+    const kinds={};
+    for(const h of history) kinds[h.kind]=(kinds[h.kind]||0)+1;
+    const kindMax=Math.max(1,...Object.values(kinds));
+    const sentTotal=history.reduce((s,h)=>s+(h.sent||0),0);
+    const bar=(label,val,max)=>`<div style="display:flex;align-items:center;gap:8px;font-size:12px"><span style="width:96px;color:var(--m)">${esc(label)}</span><span style="flex:1;height:10px;border-radius:99px;background:rgba(255,255,255,.07);overflow:hidden"><span style="display:block;height:100%;width:${Math.round(100*Math.min(1,val/max))}%;background:linear-gradient(90deg,#8f9dff,#5f70f2);border-radius:99px"></span></span><b style="min-width:34px;text-align:right">${val}</b></div>`;
+    const dayNames=['-6d','-5d','-4d','-3d','-2d','-1d','Today'];
+    box.innerHTML=`<div class="card"><h3>Overview</h3>
+      <div class="statgrid">
+        <div class="stat"><b>${users.length}</b><span>Bot users (started / messaged the bot)</span></div>
+        <div class="stat"><b>${active}</b><span>Active users · last 7 days</span></div>
+        <div class="stat"><b>${groups.length}</b><span>Connected groups (${verified} verified)</span></div>
+        <div class="stat"><b>${sentTotal}</b><span>Broadcast messages delivered</span></div>
+      </div>
+      <h3>Active users — last 7 days</h3>
+      <div style="display:grid;gap:5px">${perDay.map((v,i)=>bar(dayNames[i],v,maxDay)).join('')}</div>
+      <h3>Groups by reply mode</h3>
+      <div style="display:grid;gap:5px">${bar('All messages',modes.all,Math.max(1,groups.length))}${bar('Mentions only',modes.mentions,Math.max(1,groups.length))}</div>
+      <h3>Broadcasts by type</h3>
+      <div style="display:grid;gap:5px">${Object.keys(kinds).length?Object.entries(kinds).map(([k,v])=>bar(k,v,kindMax)).join(''):'<div class="hint">No broadcasts sent yet</div>'}</div>
+    </div>`;
+  }catch(e){ box.innerHTML='<div class="card"><div class="empty">'+esc(e.message)+'</div></div>'; }
+}
+
+/* ---------- tabs ---------- */
+const TABS=[['overview','Overview'],['users','Users'],['groups','Groups'],['broadcast','Broadcast'],['scheduler','Scheduler'],['moderation','Moderation'],['settings','Settings'],['ai','AI Operator']];
+function renderSeg(){
+  $('#tabSeg').innerHTML=TABS.map(([k,l])=>`<button type="button" class="${currentTab===k?'on':''}" data-action="tab" data-tab="${k}">${l}</button>`).join('');
+}
+async function renderTab(){
+  renderSeg();
+  const pane=$('#pane');
+  if(currentTab==='overview'){ pane.innerHTML='<div class="card"><div class="empty">See the overview cards above. Pick a tab below for details.</div></div>'; return; }
+  if(currentTab==='users') return renderUsersTab(pane);
+  if(currentTab==='groups') return renderGroupsTab(pane);
+  if(currentTab==='broadcast') return renderBroadcastTab(pane);
+  if(currentTab==='scheduler') return renderSchedulerTab(pane);
+  if(currentTab==='moderation') return renderModerationTab(pane);
+  if(currentTab==='ai') return renderAiTab(pane);
+  return renderSettingsTab(pane);
+}
+
+/* ---------- users ---------- */
+let userQuery='';
+function renderUserRows(){
+  const box=$('#tgUserList'); if(!box) return;
+  const needle=userQuery.trim().toLocaleLowerCase();
+  const rows=allUsers.filter(u=>!needle||String(u.name||'').toLocaleLowerCase().includes(needle)||String(u.id).includes(needle)||String(u.username||'').toLocaleLowerCase().includes(needle));
+  const shown=$('#tgUserShown'); if(shown) shown.textContent=rows.length+' user(s) shown';
+  box.innerHTML=rows.length?rows.map(u=>`<div class="list-item">
+    <div class="avatar" style="background:linear-gradient(135deg,#8b9bff,#5b6cf0)">${esc((u.name||'?').slice(0,2).toUpperCase())}</div>
+    <span style="min-width:0;flex:1"><b>${esc(u.name)}</b><div class="hint">${esc(u.username||'id '+u.id)} · ${u.messages} msg · ${esc(u.last_activity?String(u.last_activity).slice(5,16):'—')}</div></span>
+    <span class="row" style="gap:6px;flex:none">
+      <button type="button" class="btn sm" data-action="user-view" data-uid="${esc(u.id)}">View</button>
+      <button type="button" class="btn sm ghost" data-action="user-clear" data-uid="${esc(u.id)}">Clear history</button>
+      <button type="button" class="btn sm red" data-action="user-delete" data-uid="${esc(u.id)}">Delete</button>
+    </span></div>`).join(''):'<div class="empty">No users yet — anyone who starts or messages the bot appears here automatically.</div>';
+}
+async function renderUsersTab(pane){
+  pane.innerHTML=`<div class="card"><h3>Bot users</h3>
+    <div class="hint">Everyone who started or messaged the bot. Select a user to see conversation, memories and files.</div>
+    <div class="row" style="margin-top:8px"><input id="userSearch" placeholder="Search name, @username or id…" style="flex:1;min-width:160px" oninput="userQuery=this.value;renderUserRows()"><span class="badge" id="tgUserShown">0 shown</span></div>
+    <div id="tgUserList" class="scroll-box" style="margin-top:10px"><div class="empty">Loading…</div></div>
+    <div id="userDetail" style="margin-top:12px"></div></div>`;
+  try{ const d=await api('/api/users'); allUsers=d.users||[]; renderUserRows(); }
+  catch(e){ $('#tgUserList').innerHTML='<div class="empty">'+esc(e.message)+'</div>'; }
+}
+async function loadUserDetail(uid){
+  const box=$('#userDetail'); if(!box) return;
+  try{
+    const d=await api('/api/users/'+encodeURIComponent(uid));
+    const u=d.user||{};
+    const memRow=(m)=>`<div class="list-item"><span style="flex:1">${esc(m.content)}</span><button type="button" class="btn sm red" data-action="mem-del" data-uid="${esc(uid)}" data-id="${esc(m.id)}">✕</button></div>`;
+    box.innerHTML=`<div class="divider"></div><h3>${esc(u.name||('User '+uid))}</h3>
+      ${kv('Username',u.username||'—')}${kv('Model',u.model||'default')}${kv('Style',u.style||'default')}
+      ${kv('Messages',(u.stats&&u.stats.messages_sent)||0)}${kv('Cost USD',(u.stats&&u.stats.cost_usd)||0)}
+      <h3>Memories</h3>
+      <div id="memList" class="scroll-box">${(u.memories||[]).length?(u.memories||[]).map(memRow).join(''):'<div class="empty">No memories</div>'}</div>
+      ${field('New memory','<input id="memNew" placeholder="A lasting fact about this user">')}
+      <div class="row"><button type="button" class="btn sm" data-action="mem-add" data-uid="${esc(uid)}">Add memory</button><button type="button" class="btn sm red" data-action="mem-clear" data-uid="${esc(uid)}">Clear all memories</button></div>
+      <h3>Files</h3>${(u.files||[]).length?(u.files||[]).map(f=>`<div class="list-item"><span>${esc(f.filename)}</span><span class="badge">${f.processed?'indexed':'pending'}</span></div>`).join(''):'<div class="empty">No files</div>'}
+      <h3>Chat history (${(d.messages||[]).length})</h3>
+      <div class="scroll-box">${(d.messages||[]).map(m=>`<div class="list-item"><b>${esc(m.role)}</b><span>${esc((m.text||'').slice(0,220))}</span></div>`).join('')||'<div class="empty">Empty</div>'}</div>`;
+  }catch(e){ box.innerHTML='<div class="empty">'+esc(e.message)+'</div>'; }
+}
+
+/* ---------- groups ---------- */
+function groupSettingsHtml(prefix,s){
+  s=s||{};
+  return `${field('Reply mode',`<select id="${prefix}mode"><option value="all" ${s.group_mode==='all'?'selected':''}>All messages</option><option value="mentions" ${s.group_mode!=='all'?'selected':''}>Mentions / replies only</option></select>`)}
+    ${field('Business name',`<input id="${prefix}name" value="${esc(s.name||'')}">`)}
+    ${field('Join link',`<input id="${prefix}join" value="${esc(s.join_link||'')}">`)}
+    ${field('Welcome message',`<input id="${prefix}welcome" value="${esc(s.welcome_message||'')}">`,'Sent when a member joins. Supports {name}, {group}, {bot}, {join_link}.')}
+    ${field('Goodbye message',`<input id="${prefix}goodbye" value="${esc(s.goodbye_message||'')}">`)}
+    ${field('Notes',`<textarea id="${prefix}notes" rows="2">${esc(s.notes||'')}</textarea>`)}
+    ${boolRows(prefix,s,GROUP_KEYS)}
+    <div class="row">
+      <div style="flex:1;min-width:140px">${field('Flood limit (messages)',`<input id="${prefix}floodLimit" type="number" min="1" max="100" value="${esc(s.flood_limit??8)}">`)}</div>
+      <div style="flex:1;min-width:140px">${field('Flood window (seconds)',`<input id="${prefix}floodWindow" type="number" min="1" max="300" value="${esc(s.flood_window_seconds??10)}">`)}</div>
+    </div>
+    ${field('Blocked keywords (one per line)',`<textarea id="${prefix}blockedKeywords" rows="3">${esc((s.blocked_keywords||[]).join('\n'))}</textarea>`,'Messages containing these words are deleted in this group.')}`;
+}
+function readGroupSettings(prefix){
+  const out={group_mode:$('#'+prefix+'mode').value,name:$('#'+prefix+'name').value.trim(),
+    join_link:$('#'+prefix+'join').value.trim(),welcome_message:$('#'+prefix+'welcome').value,
+    goodbye_message:$('#'+prefix+'goodbye').value,notes:$('#'+prefix+'notes').value,
+    flood_limit:Number($('#'+prefix+'floodLimit').value)||8,
+    flood_window_seconds:Number($('#'+prefix+'floodWindow').value)||10,
+    blocked_keywords:linesOf($('#'+prefix+'blockedKeywords').value)};
+  for(const k of GROUP_KEYS) out[k]=$('#'+prefix+k).checked;
+  return out;
+}
+async function renderGroupsTab(pane){
+  pane.innerHTML=`<div class="card"><h3>Groups</h3>
+    <div class="hint">Every group the bot is in appears here automatically. Select one to manage its settings, owners, members and moderation.</div>
+    <div id="groupList" class="scroll-box" style="margin-top:10px"><div class="empty">Loading…</div></div>
+    <div class="divider"></div><h3>Register a group</h3>
+    ${field('Chat id','<input id="newGroupId" placeholder="-1001234567890">')}
+    ${field('Title','<input id="newGroupTitle" placeholder="My group">')}
+    <button type="button" class="btn wide" data-action="group-register">REGISTER GROUP</button>
+    <div class="divider"></div><div id="groupDetail"></div></div>`;
+  try{
+    const d=await api('/api/groups'); allGroups=d.groups||[];
+    $('#groupList').innerHTML=allGroups.length?allGroups.map(g=>`<div class="list-item" style="cursor:pointer" data-action="group-select" data-chat="${esc(g.chat_id)}"><span><b>${esc(g.title||g.chat_id)}</b><div class="hint">${esc(g.chat_id)} · ${esc(g.status)} · ${esc(g.settings.group_mode)}</div></span><span class="badge ${g.status==='verified'?'lime':''}">${esc(g.status)}</span></div>`).join(''):'<div class="empty">No groups yet — add the bot to a group and it appears here.</div>';
+    if(selectedChat) await loadGroupDetail(selectedChat);
+  }catch(e){ $('#groupList').innerHTML='<div class="empty">'+esc(e.message)+'</div>'; }
+}
+async function loadGroupDetail(chatId){
+  const box=$('#groupDetail'); if(!box) return;
+  try{
+    const d=await api('/api/groups/'+encodeURIComponent(chatId));
+    const g=d.group, s=d.settings;
+    box.innerHTML=`<h3>${esc(g.title||chatId)} <span class="badge ${g.status==='verified'?'lime':''}">${esc(g.status||'active')}</span></h3>
+      <div class="hint">${esc(chatId)}</div>
+      <div class="row" style="margin:8px 0"><button type="button" class="btn sm" data-action="group-verify" data-chat="${esc(chatId)}">Verify</button>
+      <button type="button" class="btn sm" data-action="group-mute" data-chat="${esc(chatId)}" data-muted="${s.bot_muted?'0':'1'}">${s.bot_muted?'Unmute bot':'Mute bot'}</button></div>
+      ${groupSettingsHtml('g_',s)}
+      <button type="button" class="btn red wide" data-action="group-save" data-chat="${esc(chatId)}">SAVE GROUP SETTINGS</button>
+      <div class="divider"></div><h3>Owners</h3>
+      ${(g.owner_ids||[]).length?g.owner_ids.map(id=>`<div class="list-item"><span>${esc(id)}</span><button type="button" class="btn sm red" data-action="group-owner-remove" data-chat="${esc(chatId)}" data-owner="${esc(id)}">✕</button></div>`).join(''):'<div class="empty">No owners</div>'}
+      ${field('Add owner id','<input id="ownerAdd" placeholder="123456789">')}
+      <button type="button" class="btn wide" data-action="group-owner-add" data-chat="${esc(chatId)}">ADD OWNER</button>
+      <div class="divider"></div><h3>Members</h3>
+      <div class="hint">${(g.member_ids||[]).length} known member(s)${(g.whitelist_ids||[]).length?' · '+(g.whitelist_ids||[]).length+' whitelisted':''}</div>
+      ${(g.whitelist_ids||[]).length?g.whitelist_ids.map(id=>`<div class="list-item"><span>${esc(id)} <span class="badge lime">whitelisted</span></span></div>`).join(''):''}
+      <h3>User moderation</h3>
+      ${field('User id','<input id="gmUser" placeholder="123456789">')}
+      ${field('Mute minutes (0 = indefinite)','<input id="gmMinutes" type="number" min="0" value="10">')}
+      <div class="row">
+        <button type="button" class="btn sm" data-action="group-member" data-mact="warn" data-chat="${esc(chatId)}">Warn</button>
+        <button type="button" class="btn sm" data-action="group-member" data-mact="mute" data-chat="${esc(chatId)}">Mute</button>
+        <button type="button" class="btn sm" data-action="group-member" data-mact="kick" data-chat="${esc(chatId)}">Kick</button>
+        <button type="button" class="btn sm red" data-action="group-member" data-mact="ban" data-chat="${esc(chatId)}">Ban</button>
+        <button type="button" class="btn sm" data-action="group-member" data-mact="unban" data-chat="${esc(chatId)}">Unban</button>
+        <button type="button" class="btn sm" data-action="group-member" data-mact="whitelist_add" data-chat="${esc(chatId)}">Whitelist</button>
+        <button type="button" class="btn sm ghost" data-action="group-member" data-mact="whitelist_remove" data-chat="${esc(chatId)}">Unwhitelist</button>
+      </div>
+      <h3>Message management</h3>
+      ${field('Message id','<input id="gmMsgId" placeholder="123">')}
+      <div class="row">
+        <button type="button" class="btn sm" data-action="group-message" data-mact="pin" data-chat="${esc(chatId)}">Pin</button>
+        <button type="button" class="btn sm" data-action="group-message" data-mact="unpin" data-chat="${esc(chatId)}">Unpin</button>
+        <button type="button" class="btn sm red" data-action="group-message" data-mact="delete" data-chat="${esc(chatId)}">Delete message</button>
+      </div>`;
+  }catch(e){ box.innerHTML='<div class="empty">'+esc(e.message)+'</div>'; }
+}
+
+/* ---------- broadcast ---------- */
+const BROADCAST_TEMPLATES={
+  morning:'Good morning everyone! Small step every day, big change over time. Have a great day ahead!',
+  announcement:'Announcement: CONTENT. Please read carefully and react if you have questions.',
+  maintenance:'Heads up: we will be offline for maintenance tonight from HH:MM. Sorry for the inconvenience — back soon!',
+  motivational:'One day or day one. You decide. Keep going, small progress still counts!'
+};
+function applyBroadcastTemplate(key){
+  const text=BROADCAST_TEMPLATES[key]; if(!text) return;
+  const box=$('#bcText'); if(box) box.value=text;
+  renderBcPreview(); toast('Template applied — edit before sending');
+}
+let bcGroupQuery='', bcUserQuery='';
+function bcCheckList(boxId, items, attr, labelOf, query){
+  const box=$(boxId); if(!box) return;
+  const needle=(query||'').trim().toLocaleLowerCase();
+  const rows=items.filter(x=>!needle||labelOf(x).toLocaleLowerCase().includes(needle)||String(x.id).includes(needle));
+  box.innerHTML=rows.length?rows.map(x=>`<label class="row" style="margin-bottom:4px"><input type="checkbox" ${attr}="${esc(x.id)}"> ${esc(labelOf(x))}</label>`).join(''):'<div class="empty">None available yet</div>';
+}
+function bcChecked(attr){ return $$(`[data-${attr}]`).filter(x=>x.checked).map(x=>x.dataset.bcGroup||x.dataset.bcUser).filter(Boolean); }
+function renderBcPreview(){
+  const box=$('#bcPreview'); if(!box) return;
+  const audience=$('#bcAudience')?.value||'all';
+  const groups=bcChecked('bc-group'), users=bcChecked('bc-user');
+  const kind=$('#bcKind')?.value||'text';
+  const text=($('#bcText')?.value||'').trim();
+  const media=($('#bcMedia')?.value||'').trim();
+  const aiImage=($('#bcAiImageToken')?.value||'').trim();
+  const who=[];
+  if(audience!=='users') who.push(groups.length?groups.length+' selected group(s)':'all authorised groups');
+  if(audience!=='groups') who.push($('#bcAllUsers')?.checked?'ALL known users':(users.length?users.length+' selected user(s)':'no users'));
+  box.innerHTML=`<b>Preview</b> — ${esc(who.join(' + '))} · ${esc(kind.toUpperCase())}${aiImage?' + AI image':''}<br>${esc(text?text.slice(0,300):'(no text)')}${kind!=='text'&&media?'<br>Media: '+esc(media.slice(0,120)):''}`;
+}
+async function loadBroadcastOptions(){
+  try{ const g=await api('/api/groups'); allGroups=g.groups||[]; bcCheckList('#bcGroupChecks',allGroups.map(x=>({id:x.chat_id,title:x.title})),'data-bc-group',x=>(x.title||x.id)+' · '+x.id,bcGroupQuery); }catch(e){}
+  try{ const u=await api('/api/users'); allUsers=u.users||[]; bcCheckList('#bcUserChecks',allUsers.map(x=>({id:x.id,name:x.name})),'data-bc-user',x=>(x.name||('User '+x.id))+' · '+x.id,bcUserQuery); }catch(e){}
+  renderBcPreview();
+}
+async function loadBroadcastHistory(){
+  const box=$('#broadcastLog'); if(!box) return;
+  try{
+    const d=await api('/api/broadcasts');
+    box.innerHTML=(d.history&&d.history.length)?d.history.slice(0,20).map(h=>`<div class="list-item" style="display:block"><div class="row"><b>${esc(h.kind)}</b><span class="badge ${h.failed?'red':'lime'}">${esc(h.sent)} sent / ${esc(h.failed)} failed</span></div><div class="hint">${esc(h.ts)} · ${esc(h.scope||'')} · ${esc(h.audience||'all')}</div><div class="hint">${esc(String(h.text||'').slice(0,140))}</div></div>`).join(''):'<div class="empty">No broadcasts yet</div>';
+  }catch(e){ box.innerHTML='<div class="empty">'+esc(e.message)+'</div>'; }
+}
+async function sendBroadcast(){
+  const body={kind:$('#bcKind').value,text:$('#bcText').value,media:$('#bcMedia').value.trim(),
+    group_ids:bcChecked('bc-group'),user_ids:bcChecked('bc-user'),
+    all_users:$('#bcAllUsers').checked,audience:($('#bcAudience')?.value||'all'),
+    image_token:($('#bcAiImageToken')?.value||''),
+    delete_after_seconds:Number($('#bcDeleteAfter').value)||0};
+  const box=$('#bcResult');
+  try{
+    const r=await post('/api/broadcasts',body);
+    box.innerHTML='<b>'+(r.failed?(r.sent?'Broadcast partially failed':'Broadcast failed'):'Broadcast accepted')+'</b><br>'+esc(r.sent+' sent / '+r.failed+' failed');
+    toast(r.failed?'Broadcast had failures':'Broadcast sent',!!r.failed);
+    await loadBroadcastHistory();
+  }catch(e){ box.innerHTML=esc(e.message); toast(e.message,true); }
+  finally{ const tok=$('#bcAiImageToken'); if(tok) tok.value=''; renderBcPreview(); }
+}
+async function renderBroadcastTab(pane){
+  pane.innerHTML=`<div class="card"><h3>Mass broadcast</h3>
+    <div class="hint">Send one text/media message to many users and/or groups at once. Preview shows exactly who will receive it before you send.</div>
+    <h3 style="margin-top:14px">AI assistance</h3>
+    <div class="hint">Describe the message; the bot drafts it (with web context when available). Review and edit before sending.</div>
+    ${field('AI topic / prompt','<input id="bcAiPrompt" placeholder="e.g. Motivational good-morning message for a fitness group">')}
+    ${field('Template','<select id="bcTemplate" onchange="applyBroadcastTemplate(this.value)"><option value="">No template</option><option value="morning">Good morning motivation</option><option value="announcement">Announcement</option><option value="maintenance">Maintenance notice</option><option value="motivational">Motivational quote</option></select>')}
+    <div class="row"><button type="button" class="btn sm" data-action="bc-ai-generate">GENERATE TEXT WITH AI</button><button type="button" class="btn sm ghost" data-action="bc-ai-image">GENERATE TEXT + IMAGE</button></div>
+    <input type="hidden" id="bcAiImageToken" value="">
+    <div class="divider"></div>
+    ${field('Audience','<select id="bcAudience"><option value="users">Only users</option><option value="groups">Only groups</option><option value="all">Groups + users</option></select>')}
+    ${field('Message','<textarea id="bcText" rows="3" placeholder="Announcement text…"></textarea>')}
+    ${field('Media type','<select id="bcKind"><option value="text">Text only</option><option value="photo">Photo</option><option value="video">Video</option><option value="document">Document</option></select>')}
+    ${field('file_id / public URL (media only)','<input id="bcMedia" placeholder="AgAC… or https://…">')}
+    ${field('Groups — tick to select (none ticked = all authorised groups)',`<input id="bcGroupSearch" placeholder="Search groups…" oninput="bcGroupQuery=this.value;loadBroadcastOptions()"><div id="bcGroupChecks" class="scroll-box" style="max-height:180px;margin-top:6px"><div class="empty">Loading groups…</div></div><div class="row" style="margin-top:6px"><button type="button" class="btn sm ghost" data-action="bc-select-groups" data-mode="all">Select all</button><button type="button" class="btn sm ghost" data-action="bc-select-groups" data-mode="none">Clear</button></div>`)}
+    ${field('Users — tick to select individually (Master only)',`<input id="bcUserSearch" placeholder="Search users…" oninput="bcUserQuery=this.value;loadBroadcastOptions()"><div id="bcUserChecks" class="scroll-box" style="max-height:180px;margin-top:6px"><div class="empty">Loading users…</div></div><div class="row" style="margin-top:6px"><button type="button" class="btn sm ghost" data-action="bc-select-users" data-mode="all">Select all</button><button type="button" class="btn sm ghost" data-action="bc-select-users" data-mode="none">Clear</button></div>`)}
+    <label class="row"><input type="checkbox" id="bcAllUsers"> Broadcast to all known users (Master only)</label>
+    ${field('Auto-delete after (seconds, 0 = keep)','<input id="bcDeleteAfter" type="number" min="0" value="0">')}
+    <div id="bcPreview" class="hint" style="margin-top:10px"></div>
+    <button type="button" class="btn red wide" data-action="broadcast-send">SEND BROADCAST</button>
+    <div id="bcResult" class="hint" style="margin-top:8px"></div>
+    <div class="divider"></div><h3>Recent broadcasts</h3><div id="broadcastLog"><div class="empty">Loading…</div></div></div>`;
+  await loadBroadcastHistory();
+  loadBroadcastOptions();
+  renderBcPreview();
+}
+
+/* ---------- scheduler ---------- */
+function renderSchedules(schedules){
+  const box=$('#scheduleList'); if(!box) return;
+  box.innerHTML=(schedules&&schedules.length)?schedules.map(s=>`<div class="list-item" style="display:block">
+    <div class="row"><b>${s.date?esc(s.date):'Daily'} ${String(s.hour).padStart(2,'0')}:${String(s.minute||0).padStart(2,'0')}</b>${s.kind&&s.kind!=='text'?'<span class="badge">'+esc(s.kind)+'</span>':''}${s.ai_prompt?'<span class="badge lime">AI</span>':''}${s.timezone?'<span class="badge">'+esc(s.timezone)+'</span>':''}
+    <span class="badge ${s.enabled?'lime':'red'}">${s.enabled?'on':'off'}</span></div>
+    <div class="hint">${esc(s.ai_prompt?('AI: '+s.ai_prompt):s.text)}</div>
+    <div class="row" style="margin-top:6px"><button type="button" class="btn sm" data-action="schedule-toggle" data-id="${esc(s.id)}" data-enabled="${s.enabled?'0':'1'}">${s.enabled?'Disable':'Enable'}</button>
+    <button type="button" class="btn sm red" data-action="schedule-del" data-id="${esc(s.id)}">✕</button></div></div>`).join(''):'<div class="empty">No scheduled messages</div>';
+}
+async function loadSchedules(){
+  try{ const s=await api('/api/schedule'); renderSchedules(s.schedules); }
+  catch(e){ const box=$('#scheduleList'); if(box) box.innerHTML='<div class="empty">'+esc(e.message)+'</div>'; }
+}
+async function renderSchedulerTab(pane){
+  pane.innerHTML=`<div class="card"><h3>Scheduled posts & automation</h3>
+    <div class="hint">Daily recurring or one-time posts to groups. Fill the AI topic to let the bot write the message at send time (web-grounded when available); otherwise the text is sent as-is.</div>
+    <div id="scheduleList"><div class="empty">Loading…</div></div>
+    <div class="divider"></div>
+    ${field('Message text','<textarea id="schText" rows="2" placeholder="Scheduled text…"></textarea>')}
+    <div class="row"><input id="schHour" type="number" min="0" max="23" placeholder="hour"><input id="schMinute" type="number" min="0" max="59" placeholder="minute"></div>
+    ${field('Group ids (blank = verified groups)','<input id="schGroups" placeholder="-100123">')}
+    <label class="row"><input type="checkbox" id="schVerified" checked> Verified groups only</label>
+    ${field('Date (blank = daily, otherwise one-time)','<input id="schDate" type="date">')}
+    ${field('Timezone (blank = server time)','<input id="schTimezone" placeholder="Asia/Kolkata">')}
+    ${field('Media type','<select id="schKind"><option value="text">Text only</option><option value="photo">Photo</option><option value="video">Video</option><option value="document">Document</option></select>')}
+    ${field('file_id / public URL (media only)','<input id="schMedia" placeholder="AgAC… or https://…">')}
+    ${field('Auto-delete after (seconds, 0 = keep)','<input id="schDeleteAfter" type="number" min="0" value="0">')}
+    <label class="row"><input type="checkbox" id="schNotify"> Notify admin after sending</label>
+    ${field('AI topic (blank = send text as-is)','<input id="schAiTopic" placeholder="e.g. Motivational good-morning message">')}
+    <button type="button" class="btn red wide" data-action="schedule-add">ADD SCHEDULE</button></div>`;
+  await loadSchedules();
+}
+
+/* ---------- moderation (global group defaults) ---------- */
+async function renderModerationTab(pane){
+  pane.innerHTML=`<div class="card"><h3>Moderation — global defaults</h3>
+    <div class="hint">These are the defaults every group inherits. A group can override any of them in the Groups tab; pinned group values always win over these.</div>
+    <div id="modDefaults"><div class="empty">Loading…</div></div>
+    <button type="button" class="btn red wide" data-action="mod-defaults-save">SAVE GLOBAL MODERATION DEFAULTS</button></div>`;
+  try{
+    const d=await api('/api/groups');
+    $('#modDefaults').innerHTML=groupSettingsHtml('md_', d.defaults);
+  }catch(e){ $('#modDefaults').innerHTML='<div class="empty">'+esc(e.message)+'</div>'; }
+}
+
+/* ---------- settings ---------- */
+function renderTgAdmins(){
+  const list=$('#tgAdminList'); if(!list) return;
+  list.innerHTML=tgAdminIds.length?tgAdminIds.map((id,i)=>`<div class="list-item"><span>Admin ${i+1}: ${esc(id)}</span><button type="button" class="btn sm red" data-action="tg-admin-remove" data-index="${i}">Remove</button></div>`).join(''):'<div class="empty">No admin IDs configured</div>';
+}
+async function renderSettingsTab(pane){
+  pane.innerHTML=`<div class="card"><h3>Bot connection</h3><div id="tgInfo">Loading…</div>
+    ${field('Bot token','<input id="tgToken" type="password" autocomplete="new-password" placeholder="Paste a new bot token to replace the saved one">','The saved token is never shown in full — only its masked form and the bot username.')}
+    <button type="button" class="btn wide" data-action="tg-token-save">SAVE BOT TOKEN</button>
+    <div class="divider"></div><h3>Administrators</h3><div id="tgAdminList"></div>
+    ${field('Add admin Telegram user ID','<input id="tgAdminNew" type="number" min="1" step="1" placeholder="123456789">')}
+    <button type="button" class="btn wide" data-action="tg-admin-add">ADD ADMIN</button>
+    <div class="divider"></div>
+    <label class="row"><input type="checkbox" id="tgReply"> Reply to the user's message</label>
+    <label class="row"><input type="checkbox" id="tgBan"> Enable banlist</label>
+    <div class="divider"></div><h3>Access codes</h3>
+    ${field('Access codes (one per line)','<textarea id="tgAccessCodes" rows="4" placeholder="One code per line"></textarea>','Users can use these codes to request access to the bot.')}
+    <div class="divider"></div><h3>Network settings</h3>
+    ${field('Connect timeout (seconds)','<input id="tgConnectTimeout" type="number" min="0.1" step="0.1">')}
+    ${field('Read timeout (seconds)','<input id="tgReadTimeout" type="number" min="0.1" step="0.1">')}
+    ${field('Write timeout (seconds)','<input id="tgWriteTimeout" type="number" min="0.1" step="0.1">')}
+    ${field('Pool timeout (seconds)','<input id="tgPoolTimeout" type="number" min="0.1" step="0.1">')}
+    ${field('Connection pool size','<input id="tgConnectionPool" type="number" min="1" step="1">')}
+    ${field('Get updates pool size','<input id="tgUpdatesPool" type="number" min="1" step="1">')}
+    ${field('Poll interval (seconds)','<input id="tgPollInterval" type="number" min="0" step="0.1">')}
+    ${field('Poll timeout (seconds)','<input id="tgPollTimeout" type="number" min="0.1" step="0.1">')}
+    ${field('Heartbeat interval (seconds)','<input id="tgHeartbeat" type="number" min="0.1" step="0.1">')}
+    ${field('Watchdog timeout (seconds; 0 disables)','<input id="tgWatchdog" type="number" min="0" step="0.1">')}
+    <button type="button" class="btn red wide" data-action="tg-save">SAVE TELEGRAM SETTINGS</button></div>`;
+  try{
+    const d=await api('/api/telegram'); tgSettings=d;
+    tgAdminIds=(Array.isArray(d.admin_ids)?d.admin_ids:(d.admin_id?[d.admin_id]:[])).map(x=>String(x));
+    $('#tgInfo').innerHTML=kv('Bot token',d.token_configured?('Saved'+(d.token_masked?' ('+d.token_masked+')':'')+(d.bot_username?' · @'+d.bot_username:'')):'Not configured')+kv('Administrators',tgAdminIds.length)+kv('Access codes',d.access_codes)+kv('Poll timeout',d.network.poll_timeout)+kv('Heartbeat',d.network.heartbeat_seconds+'s');
+    const pill=$('#tokenPill'); if(pill) pill.textContent=d.token_configured?('Token saved'+(d.bot_username?' · @'+d.bot_username:'')):'Token not configured';
+    renderTgAdmins();
+    $('#tgReply').checked=d.reply_to_message; $('#tgBan').checked=d.banlist_enabled;
+    $('#tgAccessCodes').value=(d.access_code_list||[]).join('\n');
+    const n=d.network||{};
+    $('#tgConnectTimeout').value=n.connect_timeout??''; $('#tgReadTimeout').value=n.read_timeout??'';
+    $('#tgWriteTimeout').value=n.write_timeout??''; $('#tgPoolTimeout').value=n.pool_timeout??'';
+    $('#tgConnectionPool').value=n.connection_pool_size??''; $('#tgUpdatesPool').value=n.get_updates_pool_size??'';
+    $('#tgPollInterval').value=n.poll_interval??''; $('#tgPollTimeout').value=n.poll_timeout??'';
+    $('#tgHeartbeat').value=n.heartbeat_seconds??''; $('#tgWatchdog').value=n.watchdog_seconds??'';
+  }catch(e){ $('#tgInfo').innerHTML='<div class="empty">'+esc(e.message)+'</div>'; }
+}
+
+/* ---------- AI operator ---------- */
+async function renderAiTab(pane){
+  pane.innerHTML=`<div class="card"><h3>AI group operator</h3>
+    <div class="hint">Describe what you want in plain words. The AI reads the group's context (settings, owners, recent messages) and prepares an action plan. <b>Nothing executes until you review the plan and press Apply.</b> Destructive actions (ban/kick/delete) are not in the AI allowlist.</div>
+    ${field('Target group','<select id="aiGroup"><option value="">Loading groups…</option></select>')}
+    ${field('Instruction','<textarea id="aiInstruction" rows="3" placeholder="e.g. Post a motivational message with an image today, and set flood protection on"></textarea>')}
+    <button type="button" class="btn wide" data-action="ai-plan">PREPARE PLAN</button>
+    <div id="aiPlanBox"></div></div>`;
+  try{
+    const d=await api('/api/groups');
+    const sel=$('#aiGroup');
+    sel.innerHTML=(d.groups||[]).map(g=>`<option value="${esc(g.chat_id)}">${esc(g.title||g.chat_id)} (${esc(g.chat_id)})</option>`).join('')||'<option value="">No groups yet</option>';
+    if(selectedChat) sel.value=selectedChat;
+  }catch(e){ $('#aiGroup').innerHTML='<option value="">Could not load groups</option>'; }
+}
+function renderAiPlan(plan){
+  const box=$('#aiPlanBox'); if(!box) return;
+  const names={post_message:'Post message',broadcast_groups:'Broadcast to group',schedule_post:'Schedule post',set_setting:'Change group setting'};
+  box.innerHTML=`<div class="divider"></div><h3>Plan</h3>
+    <div class="hint">${esc(plan.summary||'')}</div>
+    ${plan.actions.length?plan.actions.map((a,i)=>`<div class="list-item" style="display:block"><b>${i+1}. ${esc(names[a.action]||a.action)}</b>
+      <div class="hint">${esc(a.action==='set_setting'?(a.key+' = '+JSON.stringify(a.value)):(a.text||a.ai_prompt||''))}${a.kind&&a.kind!=='text'?' · media: '+esc(a.kind):''}${a.hour!==undefined?' · '+esc(String(a.hour).padStart(2,'0'))+':'+esc(String(a.minute||0).padStart(2,'0')):''}</div></div>`).join(''):'<div class="empty">No executable actions in this plan</div>'}
+    ${plan.dropped?'<div class="hint">'+plan.dropped+' unsupported/invalid action(s) were dropped.</div>':''}
+    <button type="button" class="btn red wide" data-action="ai-apply" ${plan.actions.length?'':'disabled'}>APPLY APPROVED ACTIONS</button>
+    <div id="aiResults"></div>`;
+}
+async function applyAiPlan(){
+  if(!aiPlan) return;
+  const chatId=$('#aiGroup')?.value||aiPlan.chat_id;
+  const r=await post('/api/telegram/ai-apply',{chat_id:chatId,actions:aiPlan.actions});
+  const box=$('#aiResults');
+  if(box) box.innerHTML='<div class="divider"></div><h3>Results</h3>'+(r.results||[]).map(x=>`<div class="list-item"><span>${esc(x.action)}</span><span class="badge ${x.ok?'lime':'red'}">${x.ok?'done':'failed'}</span>${x.error?'<span class="hint">'+esc(x.error)+'</span>':''}</div>`).join('');
+  toast('Applied '+(r.applied||0)+' action(s), '+(r.failed||0)+' failed', !!(r.failed));
+}
+
+/* ---------- actions ---------- */
+document.addEventListener('click', async (ev)=>{
+  if(ev.target.closest('input,textarea,select,label')) return;
+  const act=ev.target.closest('[data-action]'); if(!act) return;
+  const a=act.dataset.action;
+  try{
+    if(a==='tab'){ currentTab=act.dataset.tab; renderSeg(); await renderTab(); return; }
+    if(a==='user-view'){ const uid=act.dataset.uid; await loadUserDetail(uid); return; }
+    if(a==='user-clear'){ await del('/api/users/'+encodeURIComponent(act.dataset.uid)+'/history'); toast('History deleted'); await renderUsersTab($('#pane')); return; }
+    if(a==='user-delete'){ if(!confirm('Delete this user and all their history, memories and files?')) return;
+      await del('/api/users/'+encodeURIComponent(act.dataset.uid)); toast('User deleted'); await renderUsersTab($('#pane')); return; }
+    if(a==='mem-add'){ const text=$('#memNew').value.trim(); if(!text) return;
+      await post('/api/users/'+encodeURIComponent(act.dataset.uid)+'/memories',{content:text}); toast('Memory saved'); await loadUserDetail(act.dataset.uid); return; }
+    if(a==='mem-del'){ await del('/api/users/'+encodeURIComponent(act.dataset.uid)+'/memories/'+act.dataset.id); toast('Memory deleted'); await loadUserDetail(act.dataset.uid); return; }
+    if(a==='mem-clear'){ await del('/api/users/'+encodeURIComponent(act.dataset.uid)+'/memories'); toast('Memories cleared'); await loadUserDetail(act.dataset.uid); return; }
+    if(a==='group-select'){ selectedChat=act.dataset.chat; await loadGroupDetail(selectedChat); return; }
+    if(a==='group-register'){ const chat_id=$('#newGroupId').value.trim(); if(!chat_id){ toast('Chat id is required',true); return; }
+      await post('/api/groups',{chat_id,title:$('#newGroupTitle').value.trim()}); selectedChat=chat_id; toast('Group registered'); await renderGroupsTab($('#pane')); return; }
+    if(a==='group-save'){ await post('/api/groups/'+encodeURIComponent(act.dataset.chat),{settings:readGroupSettings('g_')}); toast('Group saved'); await loadGroupDetail(act.dataset.chat); return; }
+    if(a==='group-verify'){ await post('/api/groups/'+encodeURIComponent(act.dataset.chat),{action:'verify'}); toast('Group verified'); await renderGroupsTab($('#pane')); return; }
+    if(a==='group-mute'){ await post('/api/groups/'+encodeURIComponent(act.dataset.chat),{settings:{bot_muted:act.dataset.muted==='1'}}); toast('Group updated'); await renderGroupsTab($('#pane')); return; }
+    if(a==='group-owner-add'){ const id=$('#ownerAdd').value.trim(); if(!id){ toast('Owner id is required',true); return; }
+      await post('/api/groups/'+encodeURIComponent(act.dataset.chat),{action:'owner_add',owner_id:Number(id)}); toast('Owner added'); await loadGroupDetail(act.dataset.chat); return; }
+    if(a==='group-owner-remove'){ await post('/api/groups/'+encodeURIComponent(act.dataset.chat),{action:'owner_remove',owner_id:Number(act.dataset.owner)}); toast('Owner removed'); await loadGroupDetail(act.dataset.chat); return; }
+    if(a==='group-member'){ const uid=$('#gmUser').value.trim(); if(!/^\d+$/.test(uid)){ toast('Enter a numeric user id',true); return; }
+      const mact=act.dataset.mact, body={action:mact};
+      if(mact==='mute') body.minutes=Number($('#gmMinutes').value)||0;
+      const r=await post('/api/groups/'+encodeURIComponent(act.dataset.chat)+'/members/'+encodeURIComponent(uid),body);
+      toast(mact==='warn'?('Warning recorded ('+(r.warnings||0)+' total)'):'Done: '+mact);
+      await loadGroupDetail(act.dataset.chat); return; }
+    if(a==='group-message'){ const mid=$('#gmMsgId').value.trim(); if(!/^\d+$/.test(mid)){ toast('Enter a numeric message id',true); return; }
+      await post('/api/groups/'+encodeURIComponent(act.dataset.chat)+'/messages/'+encodeURIComponent(mid),{action:act.dataset.mact});
+      toast('Done: '+act.dataset.mact); return; }
+    if(a==='broadcast-send'){ await sendBroadcast(); return; }
+    if(a==='bc-select-groups'||a==='bc-select-users'){
+      const sel=a==='bc-select-groups'?'[data-bc-group]':'[data-bc-user]';
+      $$(sel).forEach(x=>{ x.checked=act.dataset.mode==='all'; }); renderBcPreview(); return; }
+    if(a==='bc-ai-generate'||a==='bc-ai-image'){
+      const prompt=($('#bcAiPrompt')?.value||'').trim()||$('#bcText').value.trim();
+      if(!prompt){ toast('Describe the message topic first',true); return; }
+      act.disabled=true; const old=act.textContent; act.textContent='GENERATING…';
+      try{ const r=await post('/api/broadcasts/generate',{prompt,with_image:a==='bc-ai-image'});
+        $('#bcText').value=r.text||'';
+        const tok=$('#bcAiImageToken'); if(tok) tok.value=r.image_token||'';
+        if(r.image_token){ const kind=$('#bcKind'); if(kind) kind.value='photo'; }
+        renderBcPreview();
+        toast(r.image_token?'AI text + image ready — review, then Send':'AI draft ready — review, then Send');
+      }finally{ act.disabled=false; act.textContent=old; }
+      return; }
+    if(a==='schedule-add'){
+      const hour=Number($('#schHour').value), minute=Number($('#schMinute').value);
+      if(!Number.isFinite(hour)||hour<0||hour>23){ toast('Enter an hour between 0 and 23',true); return; }
+      const body={hour,minute:Number.isFinite(minute)?minute:0,text:$('#schText').value.trim(),
+        group_ids:String($('#schGroups').value).split(',').map(x=>x.trim()).filter(Boolean),
+        verified_only:$('#schVerified').checked,
+        date:$('#schDate').value,kind:$('#schKind').value,media:$('#schMedia').value.trim(),
+        timezone:$('#schTimezone').value.trim(),
+        delete_after_seconds:Number($('#schDeleteAfter').value)||0,
+        ai_prompt:($('#schAiTopic')?.value||'').trim(),
+        notify_admin:$('#schNotify').checked};
+      if(!body.text&&!body.ai_prompt){ toast('Enter a message or AI topic',true); return; }
+      await post('/api/schedule',body); $('#schText').value=''; toast('Schedule saved'); await loadSchedules(); return; }
+    if(a==='schedule-del'){ await del('/api/schedule/'+encodeURIComponent(act.dataset.id)); toast('Schedule removed'); await loadSchedules(); return; }
+    if(a==='schedule-toggle'){ const enabled=act.dataset.enabled==='1';
+      const d=await api('/api/schedule'); const s=(d.schedules||[]).find(x=>x.id===act.dataset.id);
+      if(s){ await post('/api/schedule',{...s,enabled}); toast(enabled?'Schedule enabled':'Schedule disabled'); await loadSchedules(); } return; }
+    if(a==='mod-defaults-save'){ await post('/api/groups',{global:true,settings:readGroupSettings('md_')}); toast('Global moderation defaults saved'); return; }
+    if(a==='tg-token-save'){ const token=$('#tgToken').value.trim(); if(!token){ toast('Paste a bot token first',true); return; }
+      await post('/api/telegram',{token}); toast('Token saved — bot restarting'); await renderSettingsTab($('#pane')); return; }
+    if(a==='tg-admin-add'){ const raw=$('#tgAdminNew').value.trim(), id=Number(raw);
+      if(!/^\d+$/.test(raw)||!Number.isSafeInteger(id)||id<=0){ toast('Enter a valid positive Telegram user ID',true); return; }
+      tgAdminIds=[...new Set([...tgAdminIds,String(id)])]; $('#tgAdminNew').value=''; renderTgAdmins(); return; }
+    if(a==='tg-admin-remove'){ tgAdminIds=tgAdminIds.filter((_,i)=>i!==Number(act.dataset.index)); renderTgAdmins(); return; }
+    if(a==='tg-save'){ const num=(id)=>{ const v=$(id).value.trim(); return v===''?undefined:Number(v); };
+      const network={connect_timeout:num('#tgConnectTimeout'),read_timeout:num('#tgReadTimeout'),write_timeout:num('#tgWriteTimeout'),
+        pool_timeout:num('#tgPoolTimeout'),connection_pool_size:num('#tgConnectionPool'),get_updates_pool_size:num('#tgUpdatesPool'),
+        poll_interval:num('#tgPollInterval'),poll_timeout:num('#tgPollTimeout'),heartbeat_seconds:num('#tgHeartbeat'),watchdog_seconds:num('#tgWatchdog')};
+      Object.keys(network).forEach(k=>{ if(network[k]===undefined) delete network[k]; });
+      await post('/api/telegram',{reply_to_message:$('#tgReply').checked,banlist_enabled:$('#tgBan').checked,
+        access_codes:$('#tgAccessCodes').value,admin_ids:tgAdminIds.map(Number),network});
+      toast('Telegram settings saved'); await renderSettingsTab($('#pane')); return; }
+    if(a==='ai-plan'){ const chatId=$('#aiGroup')?.value||''; const instruction=($('#aiInstruction')?.value||'').trim();
+      if(!chatId||!instruction){ toast('Select a group and describe the task',true); return; }
+      const box=$('#aiPlanBox'); if(box) box.innerHTML='<div class="empty">Planning…</div>';
+      aiPlan=await post('/api/telegram/ai-plan',{chat_id:chatId,instruction});
+      renderAiPlan(aiPlan); return; }
+    if(a==='ai-apply'){ await applyAiPlan(); return; }
+  }catch(e){ toast(e.message,true); }
+});
+document.addEventListener('click', (ev)=>{
+  if(ev.target.closest('#bcAudience,#bcKind,#bcText,#bcMedia,#bcAllUsers,#bcDeleteAfter,[data-bc-group],[data-bc-user]')) renderBcPreview();
+});
+document.addEventListener('input', (ev)=>{
+  if(ev.target.closest('#bcText,#bcMedia,#bcDeleteAfter')) renderBcPreview();
+});
+
+const _hashTab=location.hash.slice(1);
+if(TABS.some(t=>t[0]===_hashTab)) currentTab=_hashTab;
+renderSeg();
+renderTab();
+loadOverview();
+</script>
+</body>
+</html>

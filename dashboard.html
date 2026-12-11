@@ -743,7 +743,6 @@ Strip Markdown tables: yes
 Quality max characters: 1800
 
 Personal chat:
-First DM welcome: [Hi {name}, welcome. Ask me anything.]
 Mirror the user's language naturally: yes
 Use Hinglish: no
 Learning from corrections: yes
@@ -859,9 +858,7 @@ function learningForm(d){
 }
 function personalForm(d){
   const p=d.personal||{};
-  return `<h3>First private message</h3>
-    ${field('First Telegram DM welcome',`<textarea id="pcWelcome" rows="3">${esc(p.first_dm_welcome||'')}</textarea>`,'Sent to real users when they first open a private chat with the bot on Telegram (not this dashboard test chat). Supports {name} and {bot}. Leave blank to use the prewritten private welcome.')}
-    <h3>Conversation preferences</h3>
+  return `<h3>Conversation preferences</h3>
     ${boolRows('pc_',p,['use_hinglish','natural_hinglish','learning_from_corrections','personalised_replies','isolated_private_memory','no_group_join_pressure'])}
     ${field('Full-memory note',`<textarea id="pcFull" rows="2">${esc(p.full_memory_note||'')}</textarea>`,'Added only when full memory is enabled for the user.')}
     <button type="button" class="btn red wide" data-action="persona-save" data-part="personal">SAVE PERSONAL CHAT</button>`;
@@ -935,7 +932,7 @@ async function savePersonaPart(part){
     await post('/api/persona',{learning:{...d.learning,link_policy:$('#lPolicy').value,auto_learn:$('#lAutoLearn').checked,
       allowed_links:linesOf($('#lAllowed').value),blocked_links:linesOf($('#lBlocked').value)}});
   }else if(part==='personal'){
-    await post('/api/persona',{personal:{...d.personal,first_dm_welcome:$('#pcWelcome').value,full_memory_note:$('#pcFull').value,
+    await post('/api/persona',{personal:{...d.personal,full_memory_note:$('#pcFull').value,
       use_hinglish:$('#pc_use_hinglish').checked,natural_hinglish:$('#pc_natural_hinglish').checked,
       learning_from_corrections:$('#pc_learning_from_corrections').checked,personalised_replies:$('#pc_personalised_replies').checked,
       isolated_private_memory:$('#pc_isolated_private_memory').checked,no_group_join_pressure:$('#pc_no_group_join_pressure').checked}});
@@ -1445,7 +1442,7 @@ async function addSchedule(){
     delete_after_seconds:Number($('#schDeleteAfter').value)||0,
     ai_prompt:($('#schAiTopic')?.value||'').trim(),
     notify_admin:$('#schNotify').checked};
-  if(!body.text){ toast('Enter a message',true); return; }
+  if(!body.text&&!body.ai_prompt){ toast('Enter a message or AI topic',true); return; }
   await post('/api/schedule',body); $('#schText').value=''; toast('Schedule saved'); await loadGroupExtras();
 }
 
@@ -1470,7 +1467,10 @@ async function loadSection(name){ section=name; $$('.nav-item').forEach(n=>n.cla
 /* ---------- interactions ---------- */
 document.addEventListener('click', async (ev)=>{
   if(ev.target.closest('input,textarea,select,label')) return;
-  const nav=ev.target.closest('.nav-item'); if(nav){ document.body.classList.add('drawer-open'); if(innerWidth<=820) document.body.classList.remove('rail-open'); await loadSection(nav.dataset.section); return; }
+  const nav=ev.target.closest('.nav-item'); if(nav){
+    if(nav.dataset.section==='telegram'){ window.open('/telegram.html','_blank'); return; }
+    if(nav.dataset.section==='behaviour'){ window.open('/behaviour.html','_blank'); return; }
+    document.body.classList.add('drawer-open'); if(innerWidth<=820) document.body.classList.remove('rail-open'); await loadSection(nav.dataset.section); return; }
   const menuBtn=ev.target.closest('[data-action="user-menu"]');
   if(menuBtn){
     const row=menuBtn.closest('.user'), menu=row?row.querySelector('.user-menu'):null;
