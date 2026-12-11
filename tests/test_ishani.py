@@ -648,21 +648,22 @@ async def test_user_memory_endpoints(api):
 
 def test_dedicated_telegram_and_behaviour_pages():
     '''Telegram Control Center and Behaviour are standalone pages.'''
-    with open('telegram.html', 'r', encoding='utf-8') as f:
+    with open('web/telegram.html', 'r', encoding='utf-8') as f:
         telegram = f.read()
     for marker in ('Telegram Control Center', 'id="statsBox"',
                    'data-action="ai-plan"', 'data-action="ai-apply"',
                    'id="bcGroupChecks"', 'data-action="bc-ai-generate"',
-                   '/api/telegram/ai-plan'):
+                   '/api/telegram/ai-plan', 'href="/behaviour.html"',
+                   'href="/dashboard.html"'):
         assert marker in telegram
-    with open('behaviour.html', 'r', encoding='utf-8') as f:
+    with open('web/behaviour.html', 'r', encoding='utf-8') as f:
         behaviour = f.read()
     for marker in ('1 · Master prompt', 'id="promptConfigInput"',
                    'data-action="prompt-generate"', 'SAVE IDENTITY & LANGUAGE'):
         assert marker in behaviour
     # the redundant first-DM control is gone from both behaviour surfaces
     assert 'id="pcWelcome"' not in behaviour
-    with open('dashboard.html', 'r', encoding='utf-8') as f:
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
         dashboard = f.read()
     assert 'id="pcWelcome"' not in dashboard
     assert "window.open('/telegram.html'" in dashboard
@@ -1392,7 +1393,7 @@ def test_help_contains_no_admin_commands(db):
 
 def test_command_center_absent_from_dashboard_html():
     '''Command Center navigation item is removed from dashboard HTML.'''
-    with open('dashboard.html', 'r', encoding='utf-8') as f:
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
         html = f.read()
     # No nav item for commands
     assert 'data-section="commands"' not in html
@@ -1405,7 +1406,7 @@ def test_command_center_absent_from_dashboard_html():
 
 def test_dashboard_admin_chat_has_no_fixed_bot_name():
     '''The admin test chat labels the model by role, not a hardcoded name.'''
-    with open('dashboard.html', 'r', encoding='utf-8') as f:
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
         html = f.read()
     assert 'Chat with SirChatalot' not in html
     assert 'Message SirChatalot' not in html
@@ -1415,7 +1416,7 @@ def test_dashboard_admin_chat_has_no_fixed_bot_name():
 
 def test_prompt_setup_has_complete_example_and_sliders():
     '''Prompt Setup ships a full neutral example and range controls.'''
-    with open('dashboard.html', 'r', encoding='utf-8') as f:
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
         html = f.read()
     assert 'COMPLETE_PROMPT_EXAMPLE' in html
     assert 'data-action="prompt-config-example"' in html

@@ -41,7 +41,7 @@ logger = get_logger('dashboard')
 
 ADMIN_CHAT_USER_ID = -999        # reserved: never a real Telegram user id (negative = test/dashboard)
 OVERRIDES_KEY = 'dashboard_overrides'
-DEFAULT_DASHBOARD_PATH = Path(__file__).resolve().parent.parent / 'dashboard.html'
+DEFAULT_DASHBOARD_PATH = Path(__file__).resolve().parent.parent / 'web' / 'dashboard.html'
 LOG_PATH = './logs/sirchatalot.log'
 
 

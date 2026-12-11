@@ -79,12 +79,12 @@ The three-command menu is registered in Telegram automatically at startup.
 aiohttp server on the same port (`PORT` on Render, otherwise
 `SIRCHATALOT_HEALTH_PORT`, default 8090), bound to `0.0.0.0`. It serves:
 
-- `/` — the single-file Neo-Brutalist dashboard (`dashboard.html`, inline CSS/JS);
+- `/` — the single-file Neo-Brutalist dashboard (`web/dashboard.html`, inline CSS/JS), plus the standalone Telegram Control Center (`/telegram.html`) and Bot Behaviour (`/behaviour.html`) pages, all served from the `web/` folder;
 - `/api/*` — JSON endpoints backed by the existing services;
 - `/health` — 200 only when MongoDB answers ping, otherwise 503.
 
-Telegram token and Admin ID can be saved or edited in the dashboard's Telegram
-Configuration panel. The token is persisted with MongoDB dashboard settings,
+Telegram token and Admin ID can be saved or edited on the Telegram Control
+Center page (`/telegram.html`). The token is persisted with MongoDB dashboard settings,
 never returned by the API, and a token change restarts polling to apply it.
 `MONGODB_URI` remains required to connect to MongoDB; a token already saved in
 MongoDB can be used without `TELEGRAM_TOKEN` in the local environment file.
