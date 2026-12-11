@@ -1066,6 +1066,32 @@ async def test_chat_turns_feed_training_capture(db):
     assert collected and collected[0][3] == 'group:-5'
 
 
+async def test_schedule_ai_generated_text(api, db):
+    await api.post('/api/groups', json={'chat_id': '-100', 'title': 'A'})
+    await db.save_scheduled({
+        'id': 'ai1', 'hour': 9, 'minute': 30, 'text': 'static fallback',
+        'ai_prompt': 'Good morning motivation', 'group_ids': ['-100'],
+        'verified_only': False, 'enabled': True})
+
+    from sirchatalot.broadcasts import ScheduleService
+    from sirchatalot.groups import GroupStore
+
+    class Bot:
+        def __init__(self):
+            self.sent = []
+
+        async def send_message(self, **kwargs):
+            self.sent.append(kwargs)
+            return type('M', (), {'message_id': 1})()
+
+    bot = Bot()
+    service = ScheduleService(db, GroupStore(db), bot,
+                              engine=_FakeLearningEngine(['AI morning message!']))
+    from datetime import datetime
+    await service.tick(datetime(2026, 11, 26, 9, 30))
+    assert [m.get('text') for m in bot.sent] == ['AI morning message!']
+
+
 async def test_join_link_placeholder_and_inline_moderated_link(db):
     groups = GroupStore(db)
     await groups.ensure_group(-1, 'Team')
@@ -1403,12 +1429,15 @@ def test_prompt_setup_has_complete_example_and_sliders():
                    'id="ragText"', 'data-action="user-menu"',
                    'data-action="user-delete"', 'class="user-menu hidden"',
                    'data-action="telegram-tab"', 'id="tgUserList"',
-                   'id="bcAudience"', 'Mass broadcast'):
+                   'id="bcAudience"', 'Mass broadcast', 'id="telegramStats"',
+                   'id="bcGroupChecks"', 'data-action="bc-ai-generate"',
+                   '1 · Master prompt', 'First Telegram DM welcome'):
         assert marker in html
     # Groups/Access/All Users are merged into the Telegram page, not separate
     # nav entries any more; the broadcast form lives only in the Broadcast tab
     for gone in ('data-section="groups"', 'data-section="access"',
-                 'data-section="users"'):
+                 'data-section="users"', 'data-section="files"',
+                 'data-section="image"', 'data-section="audio"'):
         assert gone not in html
     assert html.count('function broadcastFormHtml') == 1
     assert "name==='telegram'" in html

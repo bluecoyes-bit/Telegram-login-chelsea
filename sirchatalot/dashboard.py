@@ -173,6 +173,8 @@ class DashboardServer:
         self._runner = None
         self._site = None
         self._fallback_center = None
+        self._bot_username_cache = ''
+        self._ai_images: dict = {}
         # pristine sections, used to re-enable features toggled off at runtime
         self._base_cfg = cfg.model_copy(deep=True)
 
@@ -210,10 +212,17 @@ class DashboardServer:
             getattr(self.application, 'bot', None))
 
     def _schedule_service(self):
+        services = self._services()
+        engine = None
+        web_search = getattr(services, 'web_search', None) if services else None
+        if services is not None and getattr(services, 'registry', None) is not None:
+            from sirchatalot.model_registry import summary_engine
+            engine = summary_engine(services.registry)
         return ScheduleService(
             self.db, self._group_store(),
             getattr(self.application, 'bot', None),
-            admin_id=self.cfg.telegram.admin_id)
+            admin_id=self.cfg.telegram.admin_id,
+            engine=engine, web_search=web_search)
 
     async def _refresh_menu(self):
         '''Keep Telegram's command menu in sync with enable/disable changes.'''
@@ -1685,11 +1694,15 @@ class DashboardServer:
             return self._fail('delete_after_seconds must be a number')
         if not 0 <= delete_after <= 86400:
             return self._fail('delete_after_seconds must be between 0 and 86400')
+        media = body.get('media')
+        image_token = str(body.get('image_token') or '')
+        if image_token:
+            media = self._ai_images.pop(image_token, None) or media
         result = await self._broadcast_service().send(
             actor_id=actor, kind=str(body.get('kind') or 'text'),
             text=str(body.get('text') or ''), group_ids=body.get('group_ids'),
             user_ids=body.get('user_ids'), all_users=bool(body.get('all_users')),
-            media=body.get('media'), delete_after_seconds=delete_after,
+            media=media, delete_after_seconds=delete_after,
             audience=str(body.get('audience') or 'all'))
         if not result.get('ok') and result.get('error'):
             return self._fail(result['error'])
@@ -1697,6 +1710,32 @@ class DashboardServer:
         # report counts instead of an ok:false body the client turns into a
         # cryptic "HTTP 200" error.
         return self._ok(**{k: v for k, v in result.items() if k != 'ok'})
+
+    async def broadcast_generate(self, request):
+        '''Draft broadcast text (and optionally an AI image) from a topic.'''
+        body = await self._json(request)
+        topic = str(body.get('prompt') or body.get('text') or '').strip()
+        if not topic:
+            return self._fail('prompt is required')
+        services = self._services()
+        if services is None or getattr(services, 'registry', None) is None:
+            return self._fail('Model services are not ready', 503)
+        text = await self._schedule_service()._generate_text(topic)
+        if not text:
+            return self._fail('Could not generate a message, try again', 502)
+        image_token = ''
+        chat = getattr(services, 'chat', None)
+        if body.get('with_image') and chat is not None \
+                and getattr(chat, 'image_engine', None) is not None:
+            try:
+                image_bytes, _caption = await chat.imagine(
+                    ADMIN_CHAT_USER_ID, topic)
+            except Exception:
+                image_bytes = None
+            if image_bytes:
+                image_token = secrets.token_hex(8)
+                self._ai_images[image_token] = image_bytes
+        return self._ok(text=text, image_token=image_token)
 
     async def schedule(self, request):
         if request.method == 'GET':
@@ -1744,6 +1783,7 @@ class DashboardServer:
             'delete_after_seconds': delete_after,
             'timezone': zone_name,
             'notify_admin': bool(body.get('notify_admin')),
+            'ai_prompt': str(body.get('ai_prompt') or '').strip()[:500],
             'text': text[:4000],
             'group_ids': [str(x) for x in (body.get('group_ids') or [])],
             'verified_only': bool(body.get('verified_only', True)),
@@ -2076,7 +2116,7 @@ class DashboardServer:
 
     async def telegram(self, request):
         if request.method == 'GET':
-            return self._telegram_ok()
+            return await self._telegram_ok()
         body = await self._json(request)
         token_saved = False
         token_update = None
@@ -2144,6 +2184,7 @@ class DashboardServer:
         await self._overrides_update(telegram=tg)
         if token_update:
             self.cfg.telegram.token = token_update
+            self._bot_username_cache = ''
         if 'admin_id' in body or 'admin_ids' in body:
             notifier = self.application.bot_data.get('error_notifier')
             if notifier is not None:
@@ -2159,7 +2200,7 @@ class DashboardServer:
                 watchdog.restart_requested = True
                 self.application.create_task(self._restart_after_token_update())
                 restart_scheduled = True
-        return self._telegram_ok(token_saved=token_saved,
+        return await self._telegram_ok(token_saved=token_saved,
                                  restart_scheduled=restart_scheduled)
 
     async def _restart_after_token_update(self) -> None:
@@ -2170,9 +2211,22 @@ class DashboardServer:
         except RuntimeError:
             logger.warning('Telegram token saved; restart the process to apply it')
 
-    def _telegram_ok(self, **extra):
+    async def _telegram_ok(self, **extra):
+        token = self.cfg.telegram.token or ''
+        bot_username = getattr(self, '_bot_username_cache', '')
+        bot = getattr(self.application, 'bot', None)
+        if token and not bot_username and bot is not None and hasattr(bot, 'get_me'):
+            try:
+                me = await asyncio.wait_for(bot.get_me(), timeout=3)
+                bot_username = getattr(me, 'username', '') or ''
+                if bot_username:
+                    self._bot_username_cache = bot_username
+            except Exception:
+                bot_username = ''
         payload = dict(
-            token_configured=bool(self.cfg.telegram.token),
+            token_configured=bool(token),
+            token_masked=('••••' + token[-4:]) if token else '',
+            bot_username=bot_username,
             access_codes=len(self.cfg.telegram.access_codes),
             access_code_list=list(self.cfg.telegram.access_codes),
             admin_id=self.cfg.telegram.admin_id,
@@ -2316,6 +2370,7 @@ class DashboardServer:
             ('GET', '/api/invitations', self.invitations),
             ('GET', '/api/broadcasts', self.broadcasts),
             ('POST', '/api/broadcasts', self.broadcasts),
+            ('POST', '/api/broadcasts/generate', self.broadcast_generate),
             ('GET', '/api/schedule', self.schedule),
             ('POST', '/api/schedule', self.schedule),
             ('DELETE', '/api/schedule/{id}', self.schedule_delete),

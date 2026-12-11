@@ -16,6 +16,12 @@ from datetime import datetime
 from sirchatalot.commands import ROLE_MASTER
 from sirchatalot.logging_setup import get_logger
 
+try:
+    from telegram.error import RetryAfter
+except Exception:  # pragma: no cover - telegram is a hard dependency
+    class RetryAfter(Exception):
+        retry_after = 1
+
 logger = get_logger('broadcasts')
 
 MEDIA_METHODS = {
@@ -49,6 +55,14 @@ class BroadcastService:
         except Exception:
             logger.debug('Could not auto-delete message %s in %s',
                          message_id, chat_id, exc_info=True)
+
+    async def _send_with_retry(self, method, kwargs):
+        '''Send once, honouring Telegram's 429 retry_after with one retry.'''
+        try:
+            return await method(**kwargs)
+        except RetryAfter as exc:
+            await asyncio.sleep(min(float(getattr(exc, 'retry_after', 1) or 1), 30))
+            return await method(**kwargs)
 
     async def _all_user_ids(self) -> list[str]:
         '''Everyone who ever started or chatted with the bot (any source).'''
@@ -101,7 +115,7 @@ class BroadcastService:
                     kwargs[kind] = media
                     if text:
                         kwargs['caption'] = text[:1024]
-                message = await method(**kwargs)
+                message = await self._send_with_retry(method, kwargs)
                 item['ok'] = True
                 item['message_id'] = getattr(message, 'message_id', None)
                 if delete_after_seconds and item['message_id']:
@@ -131,7 +145,7 @@ class BroadcastService:
                         kwargs[kind] = media
                         if text:
                             kwargs['caption'] = text[:1024]
-                    message = await method(**kwargs)
+                    message = await self._send_with_retry(method, kwargs)
                     item['ok'] = True
                     item['message_id'] = getattr(message, 'message_id', None)
                     if delete_after_seconds and item['message_id']:
@@ -176,11 +190,14 @@ class ScheduleService:
     chat after a run.
     '''
 
-    def __init__(self, db, groups, bot, admin_id=None):
+    def __init__(self, db, groups, bot, admin_id=None, engine=None,
+                 web_search=None):
         self.db = db
         self.groups = groups
         self.bot = bot
         self.admin_id = admin_id
+        self.engine = engine
+        self.web_search = web_search
         self._task = None
 
     def start(self):
@@ -230,6 +247,41 @@ class ScheduleService:
                 logger.warning('Scheduled entry %s failed',
                                entry.get('id'), exc_info=True)
         return sent
+
+    async def _generate_text(self, topic: str) -> str | None:
+        '''Generate a short group message for an ai_prompt schedule entry.'''
+        if self.engine is None:
+            return None
+        context = ''
+        if self.web_search is not None:
+            try:
+                results = await self.web_search.search(topic)
+                snippets = []
+                for item in (results or [])[:3]:
+                    text = getattr(item, 'snippet', '') or (
+                        item.get('snippet', '') if isinstance(item, dict) else '')
+                    if text:
+                        snippets.append(str(text)[:300])
+                if snippets:
+                    context = '\nBackground (may be used, verify before quoting):\n' + '\n'.join(snippets)
+            except Exception:
+                logger.debug('Web context fetch failed for AI schedule', exc_info=True)
+        try:
+            result = await self.engine.complete([{
+                'role': 'user',
+                'content': (f'Write one short, friendly Telegram group message on this '
+                            f'topic: {topic}{context}\nReply with the message text '
+                            f'only, under 600 characters, no markdown fences.'),
+            }], max_tokens=500)
+        except Exception:
+            logger.debug('AI schedule generation failed', exc_info=True)
+            return None
+        content = result.message.get('content') or ''
+        if isinstance(content, list):
+            content = ''.join(str(part.get('text') or '') if isinstance(part, dict)
+                              else str(part) for part in content)
+        text = str(content).strip()
+        return text[:2000] or None
 
     async def _run_entry(self, entry: dict, now: datetime) -> int:
         # Interpret the entry in its own timezone (default: server local).
@@ -281,6 +333,11 @@ class ScheduleService:
         if kind not in MEDIA_METHODS:
             kind = 'text'
         entry_sent = 0
+        entry_text = str(entry.get('text') or '')
+        if entry.get('ai_prompt'):
+            generated = await self._generate_text(str(entry['ai_prompt']))
+            if generated:
+                entry_text = generated
         for chat_id in targets:
             try:
                 settings = await self.groups.effective_settings(chat_id)
@@ -288,7 +345,7 @@ class ScheduleService:
                     continue
                 method = getattr(self.bot, MEDIA_METHODS[kind])
                 kwargs = {'chat_id': int(chat_id)}
-                text = str(entry.get('text') or '')
+                text = entry_text
                 if kind == 'text':
                     kwargs['text'] = text
                 else:
@@ -310,7 +367,7 @@ class ScheduleService:
                 await self.bot.send_message(
                     chat_id=int(self.admin_id),
                     text=(f"Scheduled message sent to {entry_sent} group(s): "
-                          f"{str(entry.get('text') or '')[:200]}"))
+                          f"{entry_text[:200]}"))
             except Exception:
                 logger.debug('Could not notify admin about scheduled message',
                              exc_info=True)

@@ -467,8 +467,11 @@ def build_application(cfg: AppConfig, db: Database,
         await reindex_if_embeddings_changed(services)
         await ingest_common_files(services)
         from sirchatalot.broadcasts import ScheduleService
+        from sirchatalot.model_registry import summary_engine
         scheduler = ScheduleService(db, services.groups, application.bot,
-                                    admin_id=cfg.telegram.admin_id)
+                                    admin_id=cfg.telegram.admin_id,
+                                    engine=summary_engine(services.registry),
+                                    web_search=services.web_search)
         application.bot_data['scheduler'] = scheduler
         scheduler.start()
         learning_service = getattr(services, 'learning', None)

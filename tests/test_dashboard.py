@@ -287,6 +287,24 @@ async def test_learning_run_endpoint(client, dashboard):
     assert body['history'][0]['count'] == 1
 
 
+async def test_telegram_token_masked_and_broadcast_generate(client, dashboard):
+    status, data = await jget(client, '/api/telegram', headers=headers())
+    assert status == 200
+    assert data['token_configured'] is True
+    assert data['token_masked'] == '••••oken'
+    assert data['bot_username'] == ''
+
+    server, _, _ = dashboard
+    engine = server._services().registry.engines['primary']
+    engine.script.insert(0, text_result('AI generated hello'))
+    status, generated = await jpost(
+        client, '/api/broadcasts/generate', {'prompt': 'Say hello warmly'},
+        headers=headers())
+    assert status == 200
+    assert 'AI generated hello' in generated['text']
+    assert generated['image_token'] == ''
+
+
 async def test_prompt_preview_groups_and_auto_learn(client, dashboard, monkeypatch):
     server, db, _ = dashboard
     service = server._services()
