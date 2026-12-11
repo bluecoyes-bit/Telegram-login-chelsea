@@ -1689,10 +1689,14 @@ class DashboardServer:
             actor_id=actor, kind=str(body.get('kind') or 'text'),
             text=str(body.get('text') or ''), group_ids=body.get('group_ids'),
             user_ids=body.get('user_ids'), all_users=bool(body.get('all_users')),
-            media=body.get('media'), delete_after_seconds=delete_after)
+            media=body.get('media'), delete_after_seconds=delete_after,
+            audience=str(body.get('audience') or 'all'))
         if not result.get('ok') and result.get('error'):
             return self._fail(result['error'])
-        return self._ok(**result)
+        # Attempted broadcasts (even partly failed) are successful requests:
+        # report counts instead of an ok:false body the client turns into a
+        # cryptic "HTTP 200" error.
+        return self._ok(**{k: v for k, v in result.items() if k != 'ok'})
 
     async def schedule(self, request):
         if request.method == 'GET':

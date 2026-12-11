@@ -50,18 +50,37 @@ class BroadcastService:
             logger.debug('Could not auto-delete message %s in %s',
                          message_id, chat_id, exc_info=True)
 
+    async def _all_user_ids(self) -> list[str]:
+        '''Everyone who ever started or chatted with the bot (any source).'''
+        ids = set()
+        for coll in ('users', 'chat_history', 'stats'):
+            async for doc in self.db.collection(coll).find({}, {'_id': 1}):
+                try:
+                    value = int(doc['_id'])
+                except (TypeError, ValueError):
+                    continue
+                if value > 0:
+                    ids.add(value)
+        return [str(value) for value in sorted(ids)]
+
     async def send(self, *, actor_id: int, kind: str, text: str,
                    group_ids=None, user_ids=None, all_users=False,
-                   media=None, delete_after_seconds: float = 0) -> dict:
+                   media=None, delete_after_seconds: float = 0,
+                   audience: str = 'all') -> dict:
         kind = str(kind or 'text').casefold()
         if kind not in MEDIA_METHODS:
             return {'ok': False, 'error': f'Unsupported media type: {kind}'}
+        audience = str(audience or 'all').casefold()
+        if audience not in ('all', 'groups', 'users'):
+            return {'ok': False, 'error': f'Unsupported audience: {audience}'}
         text = str(text or '')
         if not text and kind != 'text':
             text = ''
         role, allowed = await self._allowed_group_ids(actor_id)
         requested = [str(x) for x in (group_ids or []) if str(x).strip()]
-        if requested:
+        if audience == 'users':
+            targets = []
+        elif requested:
             out_of_scope = [x for x in requested if x not in allowed]
             if out_of_scope:
                 return {'ok': False, 'error': 'Groups outside your scope: '
@@ -94,14 +113,13 @@ class BroadcastService:
             results.append(item)
 
         user_results = []
-        if user_ids or all_users:
+        if audience != 'groups' and (user_ids or all_users):
             if role != ROLE_MASTER:
                 return {'ok': False,
                         'error': 'User broadcasts are Master Owner only.'}
             recipients = [str(x) for x in (user_ids or []) if str(x).strip()]
             if all_users and not recipients:
-                recipients = [str(doc['_id']) async for doc in
-                              self.db.collection('users').find({}, {'_id': 1})]
+                recipients = await self._all_user_ids()
             for uid in recipients:
                 item = {'target': uid, 'kind': 'user'}
                 try:
@@ -132,6 +150,7 @@ class BroadcastService:
             'role': role,
             'kind': kind,
             'scope': 'selected' if requested else 'all_authorized',
+            'audience': audience,
             'text': text[:4000],
             'delete_after_seconds': float(delete_after_seconds or 0),
             'sent': sent,

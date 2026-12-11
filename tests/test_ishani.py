@@ -665,6 +665,27 @@ async def test_broadcast_scope_and_log(api):
     assert any(h['sent'] == 1 for h in log['history'])
 
 
+async def test_broadcast_all_users_union_and_audience(api, db):
+    # every source that proves a user started/chatted with the bot counts
+    await db.add_stats(777001, messages_sent=1)
+    await db.save_history(777002, [{'role': 'user', 'content': 'hi there'}])
+    await db.set_user_identity(777003, 'Third', 'third')
+    sent = await (await api.post('/api/broadcasts', json={
+        'actor_id': 999, 'kind': 'text', 'text': 'Hello everyone',
+        'all_users': True, 'audience': 'users'})).json()
+    assert sent['ok'] is True and sent['sent'] == 3 and sent['failed'] == 0
+    sent_chats = {kw['chat_id'] for kind, kw in api.moderation_calls
+                  if kind == 'send_message'}
+    assert sent_chats == {777001, 777002, 777003}
+    # groups-only audience with no groups registered sends to nobody
+    before = len(api.moderation_calls)
+    denied = await api.post('/api/broadcasts', json={
+        'actor_id': 999, 'kind': 'text', 'text': 'Groups only',
+        'audience': 'groups'})
+    assert denied.status == 400
+    assert len(api.moderation_calls) == before
+
+
 async def test_schedule_crud_and_delivery(api, db):
     await api.post('/api/groups', json={'chat_id': '-100', 'title': 'A'})
     saved = await (await api.post('/api/schedule', json={
@@ -1380,7 +1401,9 @@ def test_prompt_setup_has_complete_example_and_sliders():
                    'id="trUser"', 'data-action="rag-text-save"',
                    'data-action="rag-text-edit"', '/api/rag/text',
                    'id="ragText"', 'data-action="user-menu"',
-                   'data-action="user-delete"', 'class="user-menu hidden"'):
+                   'data-action="user-delete"', 'class="user-menu hidden"',
+                   'data-action="telegram-tab"', 'id="tgUserList"',
+                   'id="bcAudience"', 'Mass broadcast'):
         assert marker in html
 
 
