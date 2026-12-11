@@ -60,6 +60,32 @@ async def test_trim_preserves_rolling_summary(db):
     assert trimmed[2] == {'role': 'assistant', 'content': 'b'}
 
 
+async def test_shrink_compacts_by_message_count_below_token_budget(db):
+    '''Long histories compact by count even when tokens are well under budget.'''
+    cfg = make_config(chat={'keep_recent_messages': 4})
+    manager, registry = make_manager(
+        db, [text_result('count-triggered summary')], cfg=cfg)
+    messages = long_history(30)  # 61 messages, only ~2k tokens (< 75% of 16k)
+    engine = registry.engines['primary']
+    shrunk, _ = await manager._shrink_if_needed(engine, messages)
+    assert len(shrunk) == 2 + 4
+    assert manager._is_summary(shrunk[1])
+    assert 'count-triggered summary' in shrunk[1]['content']
+    assert shrunk[-1] == messages[-1]
+
+
+async def test_shrink_trims_by_count_when_summarize_disabled(db):
+    from sirchatalot.chat_manager import MAX_HISTORY_MESSAGES
+    cfg = make_config(chat={'summarize_too_long': False})
+    manager, registry = make_manager(db, [], cfg=cfg)
+    messages = long_history(40)  # 81 messages, still under the token budget
+    engine = registry.engines['primary']
+    shrunk, _ = await manager._shrink_if_needed(engine, messages)
+    assert len(shrunk) <= MAX_HISTORY_MESSAGES
+    assert not any(manager._is_summary(m) for m in shrunk)
+    assert shrunk[-1] == messages[-1]
+
+
 # ---- memory ----
 
 async def test_memory_store_roundtrip(db):

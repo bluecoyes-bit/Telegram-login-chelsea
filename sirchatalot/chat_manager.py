@@ -20,6 +20,11 @@ ERROR_REPLY = ('Sorry, I could not get an answer to your message. '
                'Please try again or /delete your chat history.')
 
 SUMMARY_MARKER = '<Conversation summary>'
+# Bound how much verbatim history is re-sent to the model on every turn.
+# Beyond this many messages the older turns are folded into the rolling
+# summary even when they are short, so prompt tokens stay bounded all the
+# time instead of only reacting once the token budget is nearly exhausted.
+MAX_HISTORY_MESSAGES = 48
 COMPACT_INSTRUCTION = (
     'You maintain a running summary of a conversation. The user message contains '
     'the current summary (possibly empty) followed by newer messages. Produce an '
@@ -155,13 +160,32 @@ class ChatManager:
     async def _shrink_if_needed(self, engine, messages: list) -> tuple[list, Usage]:
         usage = Usage()
         limit = engine.spec.max_history_tokens
-        if engine.count_tokens(messages) <= int(limit * self.cfg.chat.compact_threshold):
+        counts = [engine.count_tokens([message]) for message in messages]
+        total = sum(counts)
+        over_tokens = total > int(limit * self.cfg.chat.compact_threshold)
+        over_count = len(messages) > MAX_HISTORY_MESSAGES
+        if not over_tokens and not over_count:
             return messages, usage
         if self.cfg.chat.summarize_too_long:
             messages, usage = await self._compact(messages)
-        # safety net: trim if still over budget (huge tail messages, failed summary)
-        while engine.count_tokens(messages) > int(limit * 0.8) and len(messages) > 2:
-            messages = self._trim_one(messages)
+            counts = [engine.count_tokens([message]) for message in messages]
+            total = sum(counts)
+        # Safety net: trim while still over budget. Per-message counts are
+        # decremented as messages drop, so this stays O(n) instead of
+        # re-encoding the whole history on every single trim.
+        hard_limit = int(limit * 0.8)
+        while (total > hard_limit or len(messages) > MAX_HISTORY_MESSAGES) \
+                and len(messages) > 2:
+            keep = 1
+            if len(messages) > 1 and self._is_summary(messages[1]):
+                keep = 2
+            drop = 1
+            while (keep + drop < len(messages)
+                   and messages[keep + drop].get('role') == 'tool'):
+                drop += 1
+            total -= sum(counts[keep:keep + drop])
+            del counts[keep:keep + drop]
+            messages = messages[:keep] + messages[keep + drop:]
         return messages, usage
 
     def _trim_one(self, messages: list) -> list:
