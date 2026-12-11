@@ -684,6 +684,49 @@ async def test_rag_upload_search_and_delete(client, dashboard):
     assert rag['files'] == []
 
 
+async def test_rag_text_insert_read_and_update(client, dashboard):
+    server, _, _ = dashboard
+
+    async def _no_summary(*args, **kwargs):
+        return ''
+
+    server._services().chat.summarize_text = _no_summary
+    status, data = await jpost(client, '/api/rag/upload', {
+        'filename': 'knowledge.txt', 'owner': '0',
+        'data': base64.b64encode('Delivery takes 2 to 4 days.'.encode()).decode(),
+    }, headers=headers())
+    assert status == 200
+
+    status, got = await jget(
+        client, '/api/rag/text?owner=0&filename=knowledge.txt', headers=headers())
+    assert status == 200
+    assert got['text'] == 'Delivery takes 2 to 4 days.'
+
+    # saving the same filename again replaces the indexed text
+    status, _ = await jpost(client, '/api/rag/upload', {
+        'filename': 'knowledge.txt', 'owner': '0',
+        'data': base64.b64encode('Returns are free within 7 days.'.encode()).decode(),
+    }, headers=headers())
+    assert status == 200
+    _, got = await jget(client, '/api/rag/text?owner=0&filename=knowledge.txt',
+                        headers=headers())
+    assert got['text'] == 'Returns are free within 7 days.'
+    _, found = await jpost(client, '/api/rag/search',
+                           {'query': 'free returns', 'owner': '0'}, headers=headers())
+    assert found['hits'] and found['hits'][0]['filename'] == 'knowledge.txt'
+    _, gone = await jpost(client, '/api/rag/search',
+                          {'query': 'Delivery days pan India', 'owner': '0'},
+                          headers=headers())
+    assert all('Delivery takes 2 to 4 days' not in h['text'] for h in gone['hits'])
+
+    status, _ = await jget(client, '/api/rag/text?owner=0&filename=missing.txt',
+                           headers=headers())
+    assert status == 404
+    status, _ = await jget(client, '/api/rag/text?owner=0&filename=brochure.pdf',
+                           headers=headers())
+    assert status == 400
+
+
 async def test_settings_persist_in_database(client, dashboard):
     _, db, cfg = dashboard
     _, data = await jpost(client, '/api/behaviour', {

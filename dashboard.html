@@ -539,10 +539,40 @@ async function showModels(){
     <button class="btn red wide" data-action="model-key">SAVE API KEY</button>`;
   }catch(e){}
 }
+const RAG_TEXT_EXAMPLE = `# Company knowledge
+
+## About us
+We sell kitchen appliances online in India.
+Support hours: 9am to 6pm IST, Monday to Saturday.
+
+## Products and prices
+Mixer grinder price: 2,499 rupees
+Electric kettle price: 999 rupees
+
+## Delivery and returns
+Question: Delivery kitne din me hoti hai?
+Answer: Pan-India delivery 2 to 4 days me hoti hai.
+
+Question: Return policy kya hai?
+Answer: 7-day return policy hai. Product damaged aaye to photo bhejo.
+
+## Common questions
+Question: Warranty hai kya?
+Answer: Har product par 1-year warranty hoti hai.
+
+## Contact
+Support email: support@example.com
+Support phone: +91-90000-00000`;
+
 async function showRag(){
   setPanel('RAG / Knowledge Base',`<h3>Knowledge base</h3><div id="ragFiles">Loading…</div>
     <div class="row" style="margin:10px 0"><button class="btn sm" data-action="rag-upload">＋ Upload</button>
     <button class="btn sm" data-action="rag-reindex">↻ Rebuild index</button></div>
+    <div class="divider"></div><h3>Insert text directly</h3>
+    <div class="hint">Paste knowledge as text and save — it is indexed exactly like an uploaded file. Best format: headings, one-line facts, and Question/Answer pairs (see the example). To update a saved note, press Edit on it below, change the text, then Save again with the same file name.</div>
+    ${field('File name','<input id="ragTextName" placeholder="my-knowledge.txt">')}
+    ${field('Knowledge text','<textarea id="ragText" rows="10" placeholder="Paste or type your knowledge here…"></textarea>')}
+    <div class="row"><button class="btn sm" data-action="rag-text-save">SAVE TEXT</button><button class="btn sm ghost" data-action="rag-text-example">LOAD EXAMPLE</button></div>
     ${field('Semantic search','<input id="ragQuery" placeholder="Search the knowledge base..."><button class="btn sm" data-action="rag-search" style="margin-top:6px">Search</button>')}
     <div id="ragHits"></div>
     <div class="divider"></div><h3>Runtime configuration</h3><div id="ragConfig">Loading…</div>`);
@@ -550,6 +580,7 @@ async function showRag(){
     const d=await api('/api/rag');
     $('#ragFiles').innerHTML=d.files.length?d.files.map(f=>`<div class="list-item"><span>${esc(f.owner)}/${esc(f.filename)} <small class="muted">${esc(f.chunks||0)} chunks</small></span>
       <span>${f.has_original?'<span class="badge lime">original</span>':'<span class="badge red">no file</span>'}
+      ${/\.(txt|md)$/i.test(f.filename||'')?`<button class="btn sm ghost" data-action="rag-text-edit" data-owner="${esc(f.owner)}" data-file="${esc(f.filename)}">Edit</button>`:''}
       <button class="btn sm red" data-action="rag-delete" data-owner="${esc(f.owner)}" data-file="${esc(f.filename)}">✕</button></span></div>`).join(''):'<div class="empty">No indexed documents</div>';
     $('#ragConfig').innerHTML=kv('Chunk size',d.config?d.config.chunk_size:'—')+kv('Overlap',d.config?d.config.overlap_percent:'—')+
       kv('Top-K',d.config?d.config.search_results:'—')+kv('Max distance',d.config?d.config.max_distance:'—')+
@@ -1327,6 +1358,17 @@ document.addEventListener('click', async (ev)=>{
       const d=await post('/api/rag/search',{query:q});
       $('#ragHits').innerHTML=d.hits.length?d.hits.map(h=>`<div class="list-item" style="display:block"><b>${esc(h.filename)}</b> <span class="badge">${Number(h.distance).toFixed(3)}</span><div class="hint">${esc(h.text.slice(0,300))}</div></div>`).join(''):'<div class="empty">No hits</div>'; return; }
     if(a==='rag-config'){ await post('/api/rag/config',{chunk_size:Number($('#cfgChunk').value),search_results:Number($('#cfgTopK').value)}); toast('RAG settings saved'); await loadSection('rag'); return; }
+    if(a==='rag-text-example'){ $('#ragText').value=RAG_TEXT_EXAMPLE; if(!$('#ragTextName').value.trim()) $('#ragTextName').value='example-knowledge.txt'; toast('Example loaded — edit it, then press Save text'); return; }
+    if(a==='rag-text-save'){ let name=$('#ragTextName').value.trim()||'knowledge.txt'; if(!/\.(txt|md)$/i.test(name)) name+='.txt';
+      const text=$('#ragText').value; if(!text.trim()){ toast('Paste some text first',true); return; }
+      const data='data:text/plain;base64,'+btoa(unescape(encodeURIComponent(text)));
+      act.disabled=true; act.textContent='SAVING…';
+      try{ await post('/api/rag/upload',{filename:name,data,owner:'0',content_type:'text/plain'}); toast('Text saved and indexed'); await loadSection('rag'); }
+      finally{ act.disabled=false; act.textContent='SAVE TEXT'; } return; }
+    if(a==='rag-text-edit'){ const d=await api('/api/rag/text?owner='+encodeURIComponent(act.dataset.owner)+'&filename='+encodeURIComponent(act.dataset.file));
+      $('#ragTextName').value=d.filename; $('#ragText').value=d.text;
+      document.getElementById('ragText')?.scrollIntoView({block:'nearest'});
+      toast('Editing '+d.filename+' — press Save text to update'); return; }
     if(a==='behaviour-save'){
       const payload={system_message:$('#sysPrompt').value,style:$('#styleSel').value,
         summarize_too_long:$('#behSummary').checked,moderation:$('#behModeration').checked,

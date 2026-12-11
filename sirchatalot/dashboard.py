@@ -284,8 +284,11 @@ class DashboardServer:
         if services is None or services.files_rag is None:
             raise RuntimeError('RAG is not enabled')
         filename = sanitize_filename(filename)
+        # Re-uploading a corrected text (same filename) must replace the
+        # stored original too, otherwise a later reindex restores the old text.
         await self.db.put_document(str(owner), filename, data,
-                                   content_type=content_type, source='dashboard')
+                                   content_type=content_type, source='dashboard',
+                                   replace=True)
         text = await services.files_proc.convert_bytes_to_text(data, filename)
         if not text:
             await self.db.delete_document(str(owner), filename)
@@ -898,6 +901,21 @@ class DashboardServer:
         except RuntimeError as exc:
             return self._fail(str(exc))
         return self._ok(**info)
+
+    async def rag_text(self, request):
+        '''Original text of a .txt/.md note, for direct editing in the UI.'''
+        owner = str(request.query.get('owner') or ADMIN_CHAT_USER_ID)
+        filename = str(request.query.get('filename') or '')
+        if not filename or (owner != COMMON_USER and not owner.isdigit()):
+            return self._fail('Invalid owner or filename')
+        if not filename.casefold().endswith(('.txt', '.md', '.csv', '.log')):
+            return self._fail('Direct text editing is only available for '
+                              '.txt/.md notes')
+        blob = await self.db.get_document(owner, filename)
+        if blob is None:
+            return self._fail('Original file not found', 404)
+        return self._ok(text=blob.decode('utf-8', 'replace'),
+                        filename=filename, owner=owner)
 
     async def rag_delete(self, request):
         body = await self._json(request)
@@ -2238,6 +2256,7 @@ class DashboardServer:
             ('POST', '/api/tools', self.tools_save),
             ('GET', '/api/rag', self.rag),
             ('POST', '/api/rag/upload', self.rag_upload),
+            ('GET', '/api/rag/text', self.rag_text),
             ('DELETE', '/api/rag/file', self.rag_delete),
             ('POST', '/api/rag/search', self.rag_search),
             ('POST', '/api/rag/reindex', self.rag_reindex),

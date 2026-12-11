@@ -1377,7 +1377,9 @@ def test_prompt_setup_has_complete_example_and_sliders():
                    'Groups (global defaults):', 'Auto-learn from chats: on',
                    'id="lAutoLearn"', 'data-action="training-add"',
                    'data-action="training-export"', '/api/training/examples',
-                   'id="trUser"'):
+                   'id="trUser"', 'data-action="rag-text-save"',
+                   'data-action="rag-text-edit"', '/api/rag/text',
+                   'id="ragText"'):
         assert marker in html
 
 
