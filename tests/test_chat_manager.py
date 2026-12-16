@@ -1,4 +1,4 @@
-from sirchatalot.chat_manager import ChatManager
+from sirchatalot.chat_manager import MODEL_UNAVAILABLE_TEXT, ChatManager
 from sirchatalot.model_registry import ModelRegistry
 from sirchatalot.memory import MemoryStore
 from sirchatalot.persona import PersonaStore
@@ -28,6 +28,38 @@ async def test_process_text_full_turn(db):
     stats = await db.get_stats(1)
     assert stats['messages_sent'] == 1
     assert abs(stats['cost_usd'] - (10 * 1.0 + 5 * 2.0) / 1_000_000) < 1e-12
+
+
+async def test_model_failure_replies_in_jazmin_voice(db):
+    '''When every configured model fails (tunnel down / timeout), the
+    user-facing reply is the friendly Jazmin line on every surface —
+    never the technical English error, and never a silent None.'''
+    from openai import APITimeoutError
+
+    manager, _registry = make_manager(
+        db, [APITimeoutError(request=None)])
+    # Backup engine is empty-script; make it fail too so all models fail.
+    _registry.engines['backup'].script.append(APITimeoutError(request=None))
+    outcome = await manager.process_text(1, 'hello')
+    assert outcome is not None
+    assert outcome.text == MODEL_UNAVAILABLE_TEXT
+    assert outcome.text == 'Mai thodi der me baat karti hoon...'
+    assert 'unavailable' not in outcome.text.casefold()
+
+
+async def test_unexpected_turn_failure_replies_in_jazmin_voice(db, monkeypatch):
+    '''An unexpected exception inside a turn (not a model failure) must
+    still produce the friendly reply outcome instead of None, so the
+    Telegram handler always has something to send.'''
+    manager, _registry = make_manager(db, [text_result('unused')])
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError('boom')
+
+    monkeypatch.setattr(manager, '_prepare_history', boom)
+    outcome = await manager.process_text(1, 'hello')
+    assert outcome is not None
+    assert outcome.text == 'Mai thodi der me baat karti hoon...'
 
 
 async def test_process_text_reply_context_and_timestamps(db):

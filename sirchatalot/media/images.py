@@ -168,7 +168,7 @@ class ImageEngine:
             return None, 'Your request was rejected. Please review it and try again.'
         except openai.RateLimitError as e:
             logger.error(f'Image generation rate limited by API: {e}')
-            return None, 'Service is getting rate limited. Please try again later.'
+            return None, 'Mai thodi der me baat karti hoon...'
         except openai.NotFoundError as e:
             logger.error(f'Image model/endpoint not found: {e}')
             return None, (f'The configured image model "{self.cfg.model}" does not support '
