@@ -21,11 +21,59 @@ async def test_process_text_full_turn(db):
     # history persisted with the system message first
     history = await db.get_history(1)
     assert history[0]['role'] == 'system'
-    assert history[-1] == {'role': 'assistant', 'content': 'greetings!'}
+    assert history[-1]['role'] == 'assistant'
+    assert history[-1]['content'] == 'greetings!'
+    assert history[-1]['ts']  # assistant messages carry a timestamp
     # stats recorded with cost from spec prices (10 prompt * $1/M + 5 completion * $2/M)
     stats = await db.get_stats(1)
     assert stats['messages_sent'] == 1
     assert abs(stats['cost_usd'] - (10 * 1.0 + 5 * 2.0) / 1_000_000) < 1e-12
+
+
+async def test_process_text_reply_context_and_timestamps(db):
+    '''Replying stores the quote with its date/time and prefixes the model text.'''
+    manager, _registry = make_manager(db, [text_result('it means the price list')])
+    outcome = await manager.process_text(
+        1, 'iska matlab kya hai?', reply_to={
+            'role': 'assistant', 'text': 'old answer',
+            'ts': '2026-12-11T10:00:00+00:00'})
+    assert outcome.text == 'it means the price list'
+    history = await db.get_history(1)
+    user_msgs = [m for m in history if m.get('role') == 'user']
+    assert user_msgs[0]['content'].startswith(
+        '[Replying to the assistant (you) message: "old answer"]')
+    # The quoted timestamp is kept structured for the UI, never in the prompt
+    assert '2026-12-11' not in user_msgs[0]['content'].split(']')[0]
+    assert 'iska matlab kya hai?' in user_msgs[0]['content']
+    assert user_msgs[0]['reply_to'] == {
+        'role': 'assistant', 'text': 'old answer', 'ts': '2026-12-11T10:00:00+00:00'}
+    assert user_msgs[0]['ts']  # user messages carry a timestamp too
+    assert history[-1]['ts']
+
+
+async def test_execute_turn_sources_footer_gated(db, monkeypatch):
+    '''Sources footer only when include_sources (dashboard), never for Telegram.'''
+    import sirchatalot.chat_manager as cm
+    from sirchatalot.agent import AgentOutcome
+    from sirchatalot.engine import Usage
+
+    manager, registry = make_manager(db, [text_result('unused')])
+
+    async def fake_run_turn(user_id, messages, registry_, tools, ctx, **kwargs):
+        return AgentOutcome(
+            text='search answer', messages=messages, spec=registry_.default,
+            usage=Usage(),
+            web_searches=[{'query': 'test query', 'results_count': 3}])
+
+    monkeypatch.setattr(cm, 'run_turn', fake_run_turn)
+    engine = registry.engines['primary']
+    msgs = [{'role': 'user', 'content': 'search the web for test'}]
+    with_sources = await manager._execute_turn(1, engine, list(msgs), 'search')
+    assert 'Sources:' in with_sources.text
+    assert 'test query' in with_sources.text
+    without = await manager._execute_turn(1, engine, list(msgs), 'search',
+                                          include_sources=False)
+    assert 'Sources:' not in without.text
 
 
 async def test_style_changes_system_message(db):

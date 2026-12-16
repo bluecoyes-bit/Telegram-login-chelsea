@@ -21,7 +21,7 @@ OWNERS_KEY = 'group_owners'
 
 # The exact settings keys requested for group management.
 DEFAULT_GROUP_SETTINGS = {
-    'group_mode': 'mentions',       # all | mentions
+    'group_mode': 'mentions',       # all | mentions | all_except_admins
     'bot_muted': False,
     'links_allowed': True,
     'link_removal': True,
@@ -151,7 +151,7 @@ def _overrides(raw: dict | None, defaults: dict) -> dict:
             normalized = _as_int(value, int(defaults.get(key, low)), low, high)
         elif key == 'group_mode':
             mode = str(value or '').strip().casefold()
-            normalized = mode if mode in ('all', 'mentions') else defaults.get(key)
+            normalized = mode if mode in ('all', 'mentions', 'all_except_admins') else defaults.get(key)
         else:
             continue
         if normalized != defaults.get(key):
@@ -175,7 +175,7 @@ def normalize_settings(raw: dict | None,
             out[key] = _as_int(value, int(out.get(key, low)), low, high)
         elif key == 'group_mode':
             mode = str(value or '').strip().casefold()
-            out[key] = mode if mode in ('all', 'mentions') else out[key]
+            out[key] = mode if mode in ('all', 'mentions', 'all_except_admins') else out[key]
     return out
 
 
@@ -212,13 +212,21 @@ class GroupStore:
         if title and title != record.get('title'):
             await self.db.save_group(chat_id, {'title': title})
             record['title'] = title
+        if record.get('status') == 'left':
+            # Any live activity from the group proves the bot is back inside.
+            await self.db.save_group(
+                chat_id, {'status': 'active', 'left_at': None})
+            record['status'] = 'active'
         return record
 
     async def get_group(self, chat_id: int | str) -> dict | None:
         return await self.db.get_group(chat_id)
 
-    async def list_groups(self) -> list[dict]:
-        return await self.db.list_groups()
+    async def list_groups(self, active_only: bool = False) -> list[dict]:
+        records = await self.db.list_groups()
+        if active_only:
+            records = [r for r in records if r.get('status') != 'left']
+        return records
 
     async def effective_settings(self, chat_id: int | str | None) -> dict:
         defaults = await self.global_settings()
@@ -323,7 +331,7 @@ class GroupStore:
 
     async def owner_group_ids(self, user_id: int) -> list[str]:
         out = []
-        for record in await self.list_groups():
+        for record in await self.list_groups(active_only=True):
             if int(user_id) in {int(x) for x in (record.get('owner_ids') or [])}:
                 out.append(str(record.get('chat_id') or record.get('_id')))
         return out
@@ -339,7 +347,7 @@ class GroupStore:
                                 master_id: int | None = None) -> list[str]:
         if master_id is not None and int(user_id) == int(master_id):
             return [str(r.get('chat_id') or r.get('_id'))
-                    for r in await self.list_groups()]
+                    for r in await self.list_groups(active_only=True)]
         return await self.owner_group_ids(user_id)
 
     async def register(self, chat_id: int | str, *, title: str = '',
@@ -363,6 +371,32 @@ class GroupStore:
         await self.db.save_group(chat_id, {'status': 'verified'})
         return True
 
+    async def mark_membership(self, chat_id: int | str, present: bool, *,
+                              title: str = '',
+                              member_status: str = '') -> dict:
+        '''Record one live membership check against Telegram.
+
+        Present groups keep their operator status (verified/pending/active)
+        unless they were previously marked left, in which case they become
+        active again. Absent groups become ``left``: the record, settings
+        and history are kept, but the group drops out of every
+        connected-groups list until the bot rejoins (which reactivates it).
+        '''
+        record = await self.ensure_group(chat_id, title or None)
+        now = _now()
+        fields: dict = {'last_checked_at': now}
+        if member_status:
+            fields['bot_member_status'] = member_status
+        if present:
+            if record.get('status') in ('left', None, ''):
+                fields['status'] = 'active'
+            fields['left_at'] = None
+        else:
+            fields['status'] = 'left'
+            fields['left_at'] = now
+        await self.db.save_group(chat_id, fields)
+        return await self.db.get_group(chat_id) or {}
+
     # ---- members / whitelist / warnings ----
 
     async def add_member(self, chat_id: int | str, user_id: int) -> bool:
@@ -374,7 +408,20 @@ class GroupStore:
         uid = int(user_id)
         if uid in members:
             return False
-        members = (members + [uid])[-200:]
+        members = (members + [uid])[-1000:]
+        await self.db.save_group(chat_id, {'member_ids': members})
+        return True
+
+    async def remove_member(self, chat_id: int | str, user_id: int) -> bool:
+        '''Forget a user who left/was kicked from the group.'''
+        record = await self.get_group(chat_id)
+        if not record:
+            return False
+        members = [int(x) for x in (record.get('member_ids') or [])]
+        uid = int(user_id)
+        if uid not in members:
+            return False
+        members = [m for m in members if m != uid]
         await self.db.save_group(chat_id, {'member_ids': members})
         return True
 
@@ -418,7 +465,8 @@ class GroupStore:
     # ---- rendering / moderation ----
 
     async def render_welcome(self, chat_id: int | str, *, name: str = '',
-                             bot_name: str = '', goodbye: bool = False) -> str:
+                             bot_name: str = '', goodbye: bool = False,
+                             user_id: int | None = None) -> str:
         settings = await self.effective_settings(chat_id)
         record = await self.get_group(chat_id) or {}
         group_name = (settings.get('name') or record.get('title') or 'the group')
@@ -426,6 +474,19 @@ class GroupStore:
         template = settings.get(key) or ''
         if not template:
             return ''
+        if user_id:
+            # Link form: {name} becomes a clickable mention of the user
+            # (send the result with parse_mode='HTML'). The rest of the
+            # template is escaped so operator text cannot break markup.
+            import html as _html
+            display = name or f'User {user_id}'
+            mention = (f'<a href="tg://user?id={int(user_id)}">'
+                       f'{_html.escape(display)}</a>')
+            values = {'name': mention, 'group': _html.escape(group_name),
+                      'bot': _html.escape(bot_name or 'the bot'),
+                      'join_link': _html.escape(settings.get('join_link') or '')}
+            return PLACEHOLDER_RE.sub(
+                lambda m: values[m.group(1)], _html.escape(template))
         return (PLACEHOLDER_RE.sub(
             lambda m: {'name': name or 'there', 'group': group_name,
                        'bot': bot_name or 'the bot',
@@ -481,12 +542,17 @@ class GroupStore:
     @staticmethod
     def should_reply(text: str, settings: dict, *, is_reply_to_bot: bool = False,
                      mentioned: bool = False, is_bot: bool = False,
-                     is_sticker: bool = False, behaviour: dict | None = None) -> bool:
-        '''Decide whether the bot should answer a group message.'''
+                     is_sticker: bool = False, behaviour: dict | None = None,
+                     is_admin: bool = False) -> bool:
+        '''Decide whether the bot should answer a group message.
+
+        Modes: 'all' answers everyone, 'mentions' only mentions/replies
+        to the bot, 'all_except_admins' answers every (non-admin) member
+        but never group admins/creators.'''
         behaviour = behaviour or {}
         if settings.get('bot_muted'):
             return False
-        if is_bot and behaviour.get('ignore_bots', True):
+        if is_bot and behaviour.get('ignore_bots', False):
             return False
         if is_sticker and behaviour.get('ignore_stickers', True):
             return False
@@ -505,4 +571,6 @@ class GroupStore:
         mode = settings.get('group_mode') or behaviour.get('reply_mode', 'mentions')
         if mode == 'all':
             return True
+        if mode == 'all_except_admins':
+            return not is_admin
         return bool(mentioned or is_reply_to_bot)

@@ -43,8 +43,10 @@ define a fallback chain that is tried automatically when the primary model error
 
 ## Commands
 
-The Telegram command menu and customer-facing `/help` expose exactly these three
-commands:
+The available-commands list is sent to admins only (the configured
+`admin_id`/`admin_ids`, the master owner and group owners): regular users
+receive no command list from `/help` or `/start`, and the Telegram `/` menu
+itself is scoped to admins. Admins see exactly these three commands:
 
 | Command | Description |
 |---|---|
@@ -71,7 +73,8 @@ dashboard:
 | `/statistics` | Usage statistics and approximate cost |
 | `/limit` | Check your rate limit |
 
-The three-command menu is registered in Telegram automatically at startup.
+The three-command menu is registered in Telegram automatically at startup,
+scoped to each configured admin's chat; everyone else's default menu is empty.
 
 ## Web Control Center
 
@@ -79,13 +82,15 @@ The three-command menu is registered in Telegram automatically at startup.
 aiohttp server on the same port (`PORT` on Render, otherwise
 `SIRCHATALOT_HEALTH_PORT`, default 8090), bound to `0.0.0.0`. It serves:
 
-- `/` — the single-file Neo-Brutalist dashboard (`web/dashboard.html`, inline CSS/JS), plus the standalone Telegram Control Center (`/telegram.html`) and Bot Behaviour (`/behaviour.html`) pages, all served from the `web/` folder;
+- `/` — the unified, single-file control center (`web/dashboard.html`, inline CSS/JS): overview, AI Studio (chat + broadcast composer), audience, knowledge/RAG, behaviour, automation and settings all in one page;
+- `/telegram.html` and `/behaviour.html` — legacy deep links that redirect into the matching dashboard section;
 - `/api/*` — JSON endpoints backed by the existing services;
 - `/health` — 200 only when MongoDB answers ping, otherwise 503.
 
-Telegram token and Admin ID can be saved or edited on the Telegram Control
-Center page (`/telegram.html`). The token is persisted with MongoDB dashboard settings,
-never returned by the API, and a token change restarts polling to apply it.
+The Telegram token, admins and default model are edited in the dashboard's
+**Settings** section (or via `/telegram.html`, which opens it). The token is
+persisted with MongoDB dashboard settings, never returned by the API, and a
+token change restarts polling to apply it.
 `MONGODB_URI` remains required to connect to MongoDB; a token already saved in
 MongoDB can be used without `TELEGRAM_TOKEN` in the local environment file.
 
@@ -172,6 +177,27 @@ database name to match `MONGODB_DATABASE`):
 `numDimensions` must match the embedding model: 1536 for `text-embedding-3-small`
 (the default), 384 for the `local` ONNX MiniLM provider. Without this index the
 bot automatically uses application-side cosine similarity instead.
+
+### Media storage (optional, S3-compatible)
+
+Dashboard → System Settings → Media storage accepts any S3-compatible API
+(Filebase `https://s3.filebase.io`, AWS S3, MinIO, R2): endpoint, region
+(`auto` for Filebase), bucket, Access Key ID and Secret Access Key. Requests
+are AWS SigV4-signed; the secret is stored encrypted in MongoDB and never
+returned by the API. **TEST CONNECTION** verifies credentials, creates the
+bucket if missing, and runs a put/get/delete round-trip. Once saved, media
+bytes are stored in the bucket as the primary copy: uploaded documents
+(registry keeps an `s3:bucket/key` blob reference), chat photos (history
+keeps an `s3://` reference, expanded inline only for the model call), and the
+profile photo. MongoDB then holds only registries, chunks, history text and
+the media index — objects uploaded before storage was configured stay in
+MongoDB/GridFS and remain readable.
+
+Every received medium is registered in the `media_index` collection with its
+Telegram identifiers (`file_id`, `file_unique_id`, `file_type`, `file_size`,
+`user_id`) and one `locations` entry per concrete copy (`mongodb` GridFS /
+chat history, or `filebase` with bucket + key), so it is always visible which
+copy lives where: `GET /api/storage/media?user_id=<id>`.
 
 ### telegram (required)
 

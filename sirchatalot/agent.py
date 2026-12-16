@@ -8,6 +8,7 @@ import asyncio
 import json
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 from sirchatalot.config import ModelSpec
 from sirchatalot.engine import Usage
@@ -16,6 +17,10 @@ from sirchatalot.model_registry import ModelRegistry
 from sirchatalot.tools import ToolContext, ToolRegistry, ToolResult
 
 logger = get_logger('agent')
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _wants_web_search(text: str) -> bool:
@@ -68,7 +73,7 @@ def _status_for(call: dict) -> str:
     except json.JSONDecodeError:
         args = {}
     if name == 'web_search':
-        return f'🔍 Searching the web: {str(args.get("query", ""))[:80]}'
+        return 'Ek min. deti hun....'
     if name == 'url_opener':
         return f'📄 Opening {str(args.get("url", ""))[:80]}'
     if name == 'semantic_search':
@@ -100,6 +105,7 @@ class AgentOutcome:
     media: list[bytes] = field(default_factory=list)
     images_generated: int = 0
     web_searches: list[dict] = field(default_factory=list)  # list of {'query': str, 'results_count': int}
+    pending_approvals: list[dict] = field(default_factory=list)  # [{'token':..., 'tool':...}] paused for human approval
 
 
 async def run_turn(user_id: int, messages: list, registry: ModelRegistry,
@@ -119,6 +125,7 @@ async def run_turn(user_id: int, messages: list, registry: ModelRegistry,
     # identical calls within one turn are dispatched once
     call_cache: dict[tuple[str, str], ToolResult] = {}
     web_searches: list[dict] = []
+    pending_approvals: list[dict] = []
 
     # Do not leave an explicit web request to a small local model's tool-choice
     # guess. Search once, then ask the model to answer from the returned results.
@@ -159,17 +166,18 @@ async def run_turn(user_id: int, messages: list, registry: ModelRegistry,
             text = assistant.get('content') or ''
             if not text.strip():
                 text = _safe_fallback_text(messages, turn_start)
-            messages.append({'role': 'assistant', 'content': text})
+            messages.append({'role': 'assistant', 'content': text, 'ts': _now_iso()})
             return AgentOutcome(text=text, messages=messages,
                                 spec=spec, usage=total_usage, cost_usd=cost_usd,
-                                media=media, images_generated=len(media), web_searches=web_searches)
+                                media=media, images_generated=len(media), web_searches=web_searches,
+                                pending_approvals=pending_approvals)
 
         if forced_web_search:
             # A few local OpenAI-compatible models emit a textual tool marker
             # even when no tools were supplied. Do not make a second slow model
             # call or persist an orphan tool request; use this turn's results.
             text = _safe_fallback_text(messages, turn_start)
-            messages.append({'role': 'assistant', 'content': text})
+            messages.append({'role': 'assistant', 'content': text, 'ts': _now_iso()})
             return AgentOutcome(text=text, messages=messages,
                                 spec=spec, usage=total_usage, cost_usd=cost_usd,
                                 media=media, images_generated=len(media), web_searches=web_searches)
@@ -201,6 +209,10 @@ async def run_turn(user_id: int, messages: list, registry: ModelRegistry,
             tool_result = call_cache[key]
             messages.append({'role': 'tool', 'tool_call_id': call['id'],
                              'content': tool_result.for_model})
+            if getattr(tool_result, 'approval_token', None):
+                pending_approvals.append({
+                    'token': tool_result.approval_token,
+                    'tool': tool_result.approval_tool or call['function']['name']})
             # Track web searches for visibility
             if call['function']['name'] == 'web_search':
                 try:
@@ -231,6 +243,7 @@ async def run_turn(user_id: int, messages: list, registry: ModelRegistry,
     text = result.message.get('content') or ''
     if result.message.get('tool_calls') or not text.strip():
         text = _safe_fallback_text(messages, turn_start)
-    messages.append({'role': 'assistant', 'content': text})
+    messages.append({'role': 'assistant', 'content': text, 'ts': _now_iso()})
     return AgentOutcome(text=text, messages=messages, spec=spec, usage=total_usage,
-                        cost_usd=cost_usd, media=media, images_generated=len(media), web_searches=web_searches)
+                        cost_usd=cost_usd, media=media, images_generated=len(media), web_searches=web_searches,
+                        pending_approvals=pending_approvals)

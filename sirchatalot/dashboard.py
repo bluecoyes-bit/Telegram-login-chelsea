@@ -24,14 +24,19 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote, urlsplit, urlunsplit
 
+import aiohttp
 from aiohttp import web
 
+from sirchatalot import quick_replies as quick_mod
+from sirchatalot import welcome as welcome_mod
 from sirchatalot.broadcasts import (MEDIA_METHODS, BroadcastService,
                                     ScheduleService, new_schedule_id)
 from sirchatalot.commands import (COMMAND_SPECS, CommandCenter,
                                   CommandContext)
-from sirchatalot.db import COMMON_USER, Database
-from sirchatalot.groups import DEFAULT_GROUP_SETTINGS, GroupStore
+from sirchatalot.db import (COMMON_USER, RAG_TOOL_GROUPS, WEB_TOOL_GROUPS,
+                            Database)
+from sirchatalot.groups import (DEFAULT_GROUP_SETTINGS, GroupStore,
+                                normalize_settings)
 from sirchatalot.logging_setup import get_logger
 from sirchatalot.persona import (DEFAULT_BEHAVIOUR, DEFAULT_LEARNING,
                                  DEFAULT_PERSONA, DEFAULT_PERSONAL,
@@ -74,7 +79,42 @@ def _message_text(message: dict) -> str:
     return ''
 
 
+def _message_reply(message: dict):
+    '''Sanitized reply reference stored on a message, for the chat UI.'''
+    from sirchatalot.chat_manager import clean_reply_to
+    return clean_reply_to(message.get('reply_to'))
+
+
+def _message_images(message: dict) -> list:
+    '''Inline image data URLs stored in a message, for dashboard rendering.
+
+    Only data: URLs are exposed (stored photos are downscaled JPEG data
+    URIs); external image URLs are never passed through to the browser.
+    '''
+    content = message.get('content')
+    if not isinstance(content, list):
+        return []
+    images = []
+    for item in content:
+        if not isinstance(item, dict) or item.get('type') != 'image_url':
+            continue
+        url = ((item.get('image_url') or {}).get('url') or '')
+        if not isinstance(url, str):
+            continue
+        if url.startswith('data:image/'):
+            images.append(url)
+        elif url.startswith('s3://'):
+            bucket, _, key = url[5:].partition('/')
+            if bucket and key:
+                images.append(
+                    f"/api/storage/object?bucket={quote(bucket, safe='')}"
+                    f"&key={quote(key, safe='/')}")
+    return images
+
+
 def _json_safe(value):
+    if value is None or isinstance(value, str):
+        return value
     if isinstance(value, datetime):
         return value.isoformat()
     if isinstance(value, (set, tuple)):
@@ -102,7 +142,8 @@ async def apply_overrides(cfg, db: Database) -> None:
     overrides = await load_overrides(db)
     chat = overrides.get('chat') or {}
     for key in ('summarize_too_long', 'compact_threshold', 'keep_recent_messages',
-                'moderation', 'image_size', 'end_user_id', 'max_session_length'):
+                'moderation', 'image_size', 'end_user_id', 'max_session_length',
+                'split_replies'):
         if key in chat:
             setattr(cfg.chat, key, chat[key])
     files = overrides.get('files') or {}
@@ -175,6 +216,19 @@ class DashboardServer:
         self._fallback_center = None
         self._bot_username_cache = ''
         self._ai_images: dict = {}
+        # Short-lived uploads for broadcasts (in-memory, dropped after send).
+        self._broadcast_media: dict = {}
+        # Live group-membership sync (manual refresh + auto refresh on load).
+        self._group_sync_lock = asyncio.Lock()
+        self._group_sync_running = False
+        self._group_sync_tasks: set = set()
+        # InvokeAI (local image generation) discovery cache + HTTP client.
+        self._invokeai_disc_cache: dict = {}
+        self._invokeai_client = None
+        self._invokeai_jobs: dict = {}
+        # Campaign Studio background pipelines (one task per campaign).
+        self._campaign_tasks: set = set()
+        self._campaign_running: set = set()
         # pristine sections, used to re-enable features toggled off at runtime
         self._base_cfg = cfg.model_copy(deep=True)
 
@@ -227,10 +281,10 @@ class DashboardServer:
     async def _refresh_menu(self):
         '''Keep Telegram's command menu in sync with enable/disable changes.'''
         try:
-            from sirchatalot.app import telegram_menu
+            from sirchatalot.app import set_command_menu
             bot = getattr(self.application, 'bot', None)
             if bot is not None:
-                await bot.set_my_commands(await telegram_menu(self.cfg, self.db))
+                await set_command_menu(bot, self.cfg, self.db)
         except Exception:
             logger.debug('Could not refresh the Telegram command menu',
                          exc_info=True)
@@ -258,11 +312,25 @@ class DashboardServer:
             {}, {field: 1} if field else {'_id': 1})
         return {str(doc.get(field or '_id')) async for doc in cursor}
 
+    @staticmethod
+    async def _collect(cursor) -> list:
+        return [doc async for doc in cursor]
+
     async def _user_ids(self) -> set[str]:
-        ids = await self._ids_from('users')
-        ids |= await self._ids_from('chat_history')
-        ids |= await self._ids_from('stats')
-        ids |= await self._ids_from('memories', 'user_id')
+        parts = await asyncio.gather(
+            self._ids_from('users'), self._ids_from('chat_history'),
+            self._ids_from('stats'), self._ids_from('memories', 'user_id'))
+        ids = set().union(*parts)
+        # Everyone the bot has ever seen in a group (member_ids recorded
+        # on group docs) also belongs in the Audience list, even if they
+        # never opened a private chat.
+        try:
+            async for doc in self.db.collection('groups').find(
+                    {}, {'member_ids': 1}):
+                for mid in doc.get('member_ids') or []:
+                    ids.add(str(mid))
+        except Exception:
+            logger.debug('Could not collect group member ids', exc_info=True)
         # Filter to positive numeric IDs only (real Telegram users)
         return {i for i in ids if i.isdigit() and int(i) > 0}
 
@@ -272,14 +340,13 @@ class DashboardServer:
         await save_overrides(self.db, data)
 
     async def _rebuild_services(self):
-        from sirchatalot.app import (build_services, telegram_menu,
-                                     ingest_common_files,
-                                     reindex_if_embeddings_changed)
+        from sirchatalot.app import (build_services, ingest_common_files,
+                                     reindex_if_embeddings_changed,
+                                     set_command_menu)
         services = build_services(self.cfg, self.db)
         self.application.bot_data['services'] = services
         try:
-            await self.application.bot.set_my_commands(
-                await telegram_menu(self.cfg, self.db))
+            await set_command_menu(self.application.bot, self.cfg, self.db)
         except Exception:
             logger.warning('Could not refresh the Telegram command menu')
         await reindex_if_embeddings_changed(services)
@@ -295,9 +362,9 @@ class DashboardServer:
         filename = sanitize_filename(filename)
         # Re-uploading a corrected text (same filename) must replace the
         # stored original too, otherwise a later reindex restores the old text.
-        await self.db.put_document(str(owner), filename, data,
-                                   content_type=content_type, source='dashboard',
-                                   replace=True)
+        blob_id = await self.db.put_document(str(owner), filename, data,
+                                             content_type=content_type, source='dashboard',
+                                             replace=True)
         text = await services.files_proc.convert_bytes_to_text(data, filename)
         if not text:
             await self.db.delete_document(str(owner), filename)
@@ -310,6 +377,20 @@ class DashboardServer:
         if services.chat is not None:
             summary = await services.chat.summarize_text(text[:4096]) or ''
         await self.db.upsert_file(str(owner), filename, summary, True)
+        try:
+            blob_text = str(blob_id or '')
+            if blob_text.startswith('s3:'):
+                _bucket, _, _key = blob_text[3:].partition('/')
+                location = {'storage': 'filebase', 'bucket': _bucket, 'key': _key}
+            else:
+                location = {'storage': 'mongodb', 'place': 'gridfs',
+                            'owner': str(owner), 'filename': filename}
+            await self.db.record_media(
+                user_id=int(owner) if str(owner).lstrip('-').isdigit() else 0,
+                file_type='document', file_size=len(data), filename=filename,
+                content_type=content_type or '', location=location)
+        except Exception:
+            logger.warning('Could not record ingested media index entry', exc_info=True)
         return {'filename': filename, 'owner': str(owner), 'summary': summary}
 
     @staticmethod
@@ -401,22 +482,71 @@ class DashboardServer:
 
     async def users(self, request):
         search = request.query.get('search', '').strip().lower()
+        uids = sorted(await self._user_ids(), key=lambda x: int(x))
+        ids = [int(u) for u in uids]
+        # Batched reads (one query per collection) instead of 3-4 queries
+        # per user — the Audience page is the dashboard's hottest list.
+        profiles, histories, stats_by_id, file_counts = {}, {}, {}, {}
+        if ids:
+            profile_docs, history_docs, stat_docs, file_docs = \
+                await asyncio.gather(
+                    self._collect(self.db.collection('users').find(
+                        {'_id': {'$in': ids}})),
+                    self._collect(self.db.collection('chat_history').find(
+                        {'_id': {'$in': ids}}, {'_id': 1, 'updated_at': 1})),
+                    self._collect(self.db.collection('stats').find(
+                        {'_id': {'$in': ids}})),
+                    self._collect(self.db.collection('files').find(
+                        {'owner': {'$in': [str(i) for i in ids]}},
+                        {'owner': 1})))
+            for doc in profile_docs:
+                try:
+                    profiles[int(doc.get('_id'))] = doc
+                except (TypeError, ValueError):
+                    continue
+            for doc in history_docs:
+                try:
+                    histories[int(doc.get('_id'))] = doc
+                except (TypeError, ValueError):
+                    continue
+            for doc in stat_docs:
+                try:
+                    stats_by_id[int(doc.get('_id'))] = doc
+                except (TypeError, ValueError):
+                    continue
+            for doc in file_docs:
+                owner = str(doc.get('owner') or '')
+                file_counts[owner] = file_counts.get(owner, 0) + 1
+        from sirchatalot import leads as leads_mod
+        try:
+            lead_cfg = await leads_mod.get_config(self.db)
+        except Exception:
+            lead_cfg = leads_mod.DEFAULT_CONFIG
         result = []
-        for uid in sorted(await self._user_ids(), key=lambda x: int(x)):
-            profile = await self.db.collection('users').find_one({'_id': int(uid)})
-            history = await self.db.collection('chat_history').find_one({'_id': int(uid)})
-            stats = await self.db.get_stats(int(uid))
+        for uid, iid in zip(uids, ids):
+            profile = profiles.get(iid)
             name = (profile or {}).get('full_name') or f'User {uid}'
             if search and search not in name.lower() and search not in uid:
                 continue
-            updated = (history or {}).get('updated_at')
+            updated = (histories.get(iid) or {}).get('updated_at')
             result.append({
                 'id': uid, 'name': name,
                 'username': (profile or {}).get('username'),
                 'model': (profile or {}).get('selected_model'),
-                'messages': (stats or {}).get('messages_sent', 0),
+                'messages': (stats_by_id.get(iid) or {}).get('messages_sent', 0),
                 'last_activity': _json_safe(updated) if updated else None,
-                'files': len(await self.db.list_files(uid)),
+                'files': file_counts.get(str(iid), 0),
+                # True only when this user has ever opened a private chat
+                # with the bot (private history / seen stamp / welcome
+                # stamp) — group-only users cannot receive DMs. The
+                # dashboard badges them "Group only" so the distinction
+                # is visible instead of surprising at broadcast time.
+                'can_dm': bool(
+                    (profile or {}).get('private_seen_at')
+                    or (profile or {}).get('private_welcome_at')
+                    or iid in histories),
+                'lead': leads_mod.snapshot(
+                    (profile or {}).get('lead'), lead_cfg),
             })
         return self._ok(users=result)
 
@@ -425,7 +555,7 @@ class DashboardServer:
         if not uid.isdigit() or int(uid) <= 0:
             return self._fail('Invalid user id')
         profile = await self.db.collection('users').find_one({'_id': int(uid)})
-        history = await self.db.get_history(int(uid)) or []
+        history = await self._full_history(int(uid))
         return self._ok(
             user={
                 'id': uid,
@@ -438,8 +568,55 @@ class DashboardServer:
                 'files': await self.db.list_files(uid),
             },
             messages=[{'role': m.get('role'), 'text': _message_text(m),
+                       'images': _message_images(m), 'ts': m.get('ts'),
+                       'reply_to': _message_reply(m),
                        'tool_calls': bool(m.get('tool_calls'))} for m in history],
         )
+
+    @staticmethod
+    def _toggles_from_disabled(disabled) -> dict:
+        return {'rag': not bool(RAG_TOOL_GROUPS & disabled),
+                'web': 'web_search' not in disabled}
+
+    async def user_tool_toggles(self, request):
+        '''RAG/Web toggles for one Telegram user (Audience chat window).
+
+        Reads/writes that user's disabled_tools — the same set the Telegram
+        /tools command manages — plus the shared new-user defaults.
+        '''
+        uid = request.match_info['uid']
+        if not uid.isdigit() or int(uid) <= 0:
+            return self._fail('Invalid user id')
+        user_id = int(uid)
+
+        async def _state() -> dict:
+            user = self._toggles_from_disabled(
+                await self.db.get_disabled_tools(user_id))
+            profile = await self.db.collection('users').find_one(
+                {'_id': user_id}, {'behaviour_enabled': 1})
+            user['behaviour'] = bool(
+                (profile or {}).get('behaviour_enabled', True))
+            return {'user_id': user_id, 'user': user,
+                    'new_user': self._toggles_from_disabled(
+                        await self.db.new_user_disabled_tools())}
+
+        if request.method == 'GET':
+            return self._ok(**await _state())
+        body = await self._json(request)
+        key = str(body.get('key') or '').strip()
+        if key not in ('rag', 'web', 'behaviour'):
+            return self._fail('key (rag/web/behaviour) is required')
+        enabled = bool(body.get('enabled'))
+        if key == 'behaviour':
+            await self.db.collection('users').update_one(
+                {'_id': user_id},
+                {'$set': {'behaviour_enabled': enabled}}, upsert=True)
+            return self._ok(**await _state())
+        disabled = await self.db.get_disabled_tools(user_id)
+        groups = RAG_TOOL_GROUPS if key == 'rag' else WEB_TOOL_GROUPS
+        disabled = (disabled - groups) if enabled else (disabled | groups)
+        await self.db.set_disabled_tools(user_id, disabled)
+        return self._ok(**await _state())
 
     async def user_file(self, request):
         uid = request.match_info['uid']
@@ -498,7 +675,8 @@ class DashboardServer:
         else:
             await self.application.bot.send_message(chat_id=int(uid), text=message)
             record = message
-        history.append({'role': 'assistant', 'content': record})
+        history.append({'role': 'assistant', 'content': record,
+                        'ts': datetime.now(timezone.utc).isoformat()})
         await self.db.save_history(int(uid), history)
         await self.db.add_stats(int(uid), messages_sent=1)
         return self._ok(sent=True, filename=filename if isinstance(attachment, dict) else None)
@@ -561,6 +739,14 @@ class DashboardServer:
         await self.db.add_memory(user_id, content, max_items)
         return self._ok(memories=await self.db.list_memories(user_id))
 
+    async def _full_history(self, user_id, scope=None) -> list:
+        '''Current history plus the verbatim archive of compacted messages,
+        so the dashboard shows the full conversation even after compaction
+        folded older turns into the rolling summary for the model.'''
+        current = await self.db.get_history(user_id, scope) or []
+        archived = await self.db.get_archived_history(user_id, scope)
+        return archived + current if archived else current
+
     # ---- admin chat ----
 
     async def chat(self, request):
@@ -569,10 +755,17 @@ class DashboardServer:
             uid_raw = request.query.get('user_id')
             if uid_raw and uid_raw.isdigit():
                 uid = int(uid_raw)
-            history = await self.db.get_history(uid) or []
+            sid = str(request.query.get('session') or 'main')
+            scope = self._session_scope(sid) if uid == ADMIN_CHAT_USER_ID else None
+            if uid == ADMIN_CHAT_USER_ID and sid != 'main' \
+                    and not await self._session_doc(sid):
+                return self._fail('Session not found', 404)
+            history = await self._full_history(uid, scope)
             return self._ok(
-                user_id=uid,
+                user_id=uid, session_id=sid,
                 messages=[{'role': m.get('role'), 'text': _message_text(m),
+                           'images': _message_images(m), 'ts': m.get('ts'),
+                           'reply_to': _message_reply(m),
                            'tool_calls': bool(m.get('tool_calls'))}
                           for m in history],
             )
@@ -583,36 +776,1436 @@ class DashboardServer:
         message = str(body.get('message', '')).strip()
         if not message:
             return self._fail('Message is required')
+        sid = str(body.get('session_id') or request.query.get('session') or 'main')
+        scope = self._session_scope(sid) if uid == ADMIN_CHAT_USER_ID else None
+        if uid == ADMIN_CHAT_USER_ID and sid != 'main' \
+                and not await self._session_doc(sid):
+            return self._fail('Session not found', 404)
+        if uid == ADMIN_CHAT_USER_ID:
+            disabled_tools, rag_grounded, behaviour_enabled = \
+                await self._session_turn_tools(sid)
+        else:
+            disabled_tools, rag_grounded, behaviour_enabled = None, False, None
         try:
-            outcome = await services.chat.process_text(uid, message)
+            from sirchatalot.chat_manager import clean_reply_to
+            outcome = await services.chat.process_text(
+                uid, message, scope=scope, disabled_tools=disabled_tools,
+                rag_grounded=rag_grounded, behaviour_enabled=behaviour_enabled,
+                reply_to=clean_reply_to(body.get('reply_to')))
         except Exception:
             logger.exception('Dashboard chat failed')
             return self._fail('Chat request failed', 500)
         if outcome is None:
             return self._fail('The assistant could not answer', 502)
-        return self._ok(text=outcome.text, media=len(outcome.media or []))
+        if uid == ADMIN_CHAT_USER_ID:
+            count = None
+            if outcome.messages:
+                count = sum(1 for m in outcome.messages
+                            if m.get('role') in ('user', 'assistant'))
+            await self._touch_session(sid, first_text=message,
+                                      message_count=count)
+        return self._ok(text=outcome.text, media=len(outcome.media or []),
+                        session_id=sid,
+                        approvals=list(getattr(
+                            outcome, 'pending_approvals', None) or []))
 
     async def chat_action(self, request):
         services = self._services()
         action = request.match_info.get('action')
         if services is None:
             return self._fail('Services are not ready', 503)
+        body = await self._json(request)
+        sid = str(body.get('session_id') or request.query.get('session') or 'main')
+        scope = self._session_scope(sid)
+        if sid != 'main' and not await self._session_doc(sid):
+            return self._fail('Session not found', 404)
         if action == 'retry':
-            outcome = await services.chat.retry(ADMIN_CHAT_USER_ID)
+            turn_disabled, turn_grounded, turn_behaviour = \
+                await self._session_turn_tools(sid)
+            outcome = await services.chat.retry(
+                ADMIN_CHAT_USER_ID, scope=scope,
+                disabled_tools=turn_disabled, rag_grounded=turn_grounded,
+                behaviour_enabled=turn_behaviour)
+            await self._touch_session(
+                sid, message_count=await self._session_message_count(sid))
             return self._ok(text=outcome.text if outcome else '',
                             found=outcome is not None)
         if action == 'undo':
-            return self._ok(undone=await services.chat.undo(ADMIN_CHAT_USER_ID))
+            undone = await services.chat.undo(ADMIN_CHAT_USER_ID, scope=scope)
+            if undone:
+                await self._touch_session(
+                    sid, message_count=await self._session_message_count(sid))
+            return self._ok(undone=undone)
         return self._fail('Unknown action')
 
     async def chat_clear(self, request):
         services = self._services()
         if services is None:
             return self._fail('Services are not ready', 503)
-        return self._ok(deleted=await services.chat.delete_chat(ADMIN_CHAT_USER_ID))
+        sid = str(request.query.get('session') or 'main')
+        if sid != 'main' and not await self._session_doc(sid):
+            return self._fail('Session not found', 404)
+        deleted = await services.chat.delete_chat(
+            ADMIN_CHAT_USER_ID, scope=self._session_scope(sid))
+        await self._touch_session(sid, message_count=0)
+        return self._ok(deleted=deleted)
+
+    # ---- dashboard chat sessions (ChatGPT-style threads) ----
+    # Each session is a fully separate conversation memory: its history and
+    # compaction archive live under the ``session:<id>`` history scope, so
+    # templates, research and experiments never bleed into one another.
+    # The legacy main chat keeps the unscoped history (scope=None).
+
+    CHAT_SESSIONS = 'chat_sessions'
+    MAIN_SESSION_ID = 'main'
+
+    @staticmethod
+    def _session_scope(session_id) -> str | None:
+        sid = str(session_id or 'main')
+        return None if sid == 'main' else f'session:{sid}'
+
+    async def _ensure_main_session(self) -> dict:
+        coll = self.db.collection(self.CHAT_SESSIONS)
+        doc = await coll.find_one({'_id': self.MAIN_SESSION_ID})
+        if doc:
+            if 'rag_enabled' not in doc or 'web_enabled' not in doc \
+                    or 'behaviour_enabled' not in doc:
+                # Migrate legacy behaviour: seed from the admin user's
+                # existing per-user tool disables (old /tools toggles).
+                # Bot Behaviour starts OFF in AI Studio unless the
+                # operator explicitly enables it for this chat.
+                disabled = await self.db.get_disabled_tools(ADMIN_CHAT_USER_ID)
+                fields = {
+                    'rag_enabled': not bool(RAG_TOOL_GROUPS & disabled),
+                    'web_enabled': 'web_search' not in disabled,
+                    'behaviour_enabled': bool(doc.get('behaviour_enabled', False)),
+                }
+                await coll.update_one(
+                    {'_id': self.MAIN_SESSION_ID}, {'$set': fields})
+                doc.update(fields)
+            return doc
+        now = datetime.now(timezone.utc)
+        history = await self.db.get_history(ADMIN_CHAT_USER_ID) or []
+        disabled = await self.db.get_disabled_tools(ADMIN_CHAT_USER_ID)
+        doc = {'_id': self.MAIN_SESSION_ID, 'owner_id': ADMIN_CHAT_USER_ID,
+               'title': 'Main chat', 'is_default': True, 'template': 'blank',
+               'created_at': now, 'updated_at': now,
+               'rag_enabled': not bool(RAG_TOOL_GROUPS & disabled),
+               'web_enabled': 'web_search' not in disabled,
+               'behaviour_enabled': False,
+               'message_count': sum(
+                   1 for m in history
+                   if m.get('role') in ('user', 'assistant'))}
+        await coll.insert_one(doc)
+        return doc
+
+    async def _session_doc(self, session_id) -> dict | None:
+        sid = str(session_id or 'main')
+        if sid == 'main':
+            return await self._ensure_main_session()
+        return await self.db.collection(self.CHAT_SESSIONS).find_one(
+            {'_id': sid, 'owner_id': ADMIN_CHAT_USER_ID})
+
+    @staticmethod
+    def _session_view(doc: dict) -> dict:
+        return {'id': doc['_id'], 'title': doc.get('title') or 'New chat',
+                'is_default': bool(doc.get('is_default')),
+                'template': doc.get('template') or 'blank',
+                'rag': bool(doc.get('rag_enabled', True)),
+                'web': bool(doc.get('web_enabled', True)),
+                'behaviour': bool(doc.get('behaviour_enabled', False)),
+                'message_count': int(doc.get('message_count') or 0),
+                'created_at': _json_safe(doc.get('created_at')),
+                'updated_at': _json_safe(doc.get('updated_at'))}
+
+    async def _list_sessions(self) -> list:
+        await self._ensure_main_session()
+        docs = [doc async for doc in self.db.collection(
+            self.CHAT_SESSIONS).find(
+                {'owner_id': ADMIN_CHAT_USER_ID}).sort('updated_at', -1)]
+        return [self._session_view(doc) for doc in docs]
+
+    async def _touch_session(self, session_id, first_text: str = '',
+                               message_count: int | None = None) -> None:
+        sid = str(session_id or 'main')
+        doc = await self._session_doc(sid)
+        if not doc:
+            return
+        fields: dict = {'updated_at': datetime.now(timezone.utc)}
+        if message_count is not None:
+            fields['message_count'] = int(message_count)
+        title = str(doc.get('title') or '')
+        if first_text and title in ('', 'New chat') and (
+                int(doc.get('message_count') or 0) == 0):
+            clean = ' '.join(str(first_text).split())[:48]
+            if clean:
+                fields['title'] = clean
+        await self.db.collection(self.CHAT_SESSIONS).update_one(
+            {'_id': sid}, {'$set': fields})
+
+    async def _session_message_count(self, session_id) -> int:
+        history = await self.db.get_history(
+            ADMIN_CHAT_USER_ID, self._session_scope(session_id)) or []
+        return sum(1 for m in history
+                   if m.get('role') in ('user', 'assistant'))
+
+    async def chat_sessions(self, request):
+        if request.method == 'GET':
+            return self._ok(sessions=await self._list_sessions())
+        body = await self._json(request)
+        template = str(body.get('template') or 'blank').strip()[:32] or 'blank'
+        template_titles = {'prompt': 'Prompt template',
+                           'research': 'Research'}
+        title = (str(body.get('title') or '').strip()[:80]
+                 or template_titles.get(template, 'New chat'))
+        coll = self.db.collection(self.CHAT_SESSIONS)
+        sid = secrets.token_hex(6)
+        while await coll.find_one({'_id': sid}):
+            sid = secrets.token_hex(6)
+        now = datetime.now(timezone.utc)
+        doc = {'_id': sid, 'owner_id': ADMIN_CHAT_USER_ID, 'title': title,
+               'is_default': False, 'template': template,
+               'rag_enabled': True, 'web_enabled': True,
+               'behaviour_enabled': False,
+               'created_at': now, 'updated_at': now, 'message_count': 0}
+        await coll.insert_one(doc)
+        return self._ok(session=self._session_view(doc))
+
+    async def chat_session_rename(self, request):
+        sid = request.match_info['sid']
+        if not await self._session_doc(sid):
+            return self._fail('Session not found', 404)
+        body = await self._json(request)
+        title = str(body.get('title') or '').strip()[:80]
+        if not title:
+            return self._fail('Title is required')
+        await self.db.collection(self.CHAT_SESSIONS).update_one(
+            {'_id': str(sid)}, {'$set': {'title': title}})
+        doc = await self._session_doc(sid)
+        return self._ok(session=self._session_view(doc))
+
+    async def chat_session_delete(self, request):
+        sid = str(request.match_info['sid'])
+        if not await self._session_doc(sid):
+            return self._fail('Session not found', 404)
+        services = self._services()
+        if services is None or services.chat is None:
+            return self._fail('Services are not ready', 503)
+        await services.chat.delete_chat(
+            ADMIN_CHAT_USER_ID, scope=self._session_scope(sid))
+        await self.db.collection(self.CHAT_SESSIONS).delete_one({'_id': sid})
+        return self._ok(deleted=sid, sessions=await self._list_sessions())
+
+    # ---- RAG / Web tool toggles (per chat session, new-user defaults) ----
+
+    @staticmethod
+    def _disabled_for_toggles(rag: bool, web: bool) -> set[str]:
+        disabled: set[str] = set()
+        if not rag:
+            disabled |= RAG_TOOL_GROUPS
+        if not web:
+            disabled |= WEB_TOOL_GROUPS
+        return disabled
+
+    async def _session_disabled_tools(self, session_id) -> set[str]:
+        doc = await self._session_doc(session_id)
+        if not doc:
+            return set()
+        return self._disabled_for_toggles(
+            bool(doc.get('rag_enabled', True)),
+            bool(doc.get('web_enabled', True)))
+
+    async def _session_turn_tools(self, session_id) -> tuple[set[str], bool, bool]:
+        '''(disabled tools, rag_grounded, behaviour_enabled) for one turn.
+
+        With the session's RAG toggle ON the turn is RAG-grounded: the
+        backend pre-retrieves source chunks and web search stays out of
+        that turn, so answers come from the documents only until the
+        operator toggles RAG off. Bot Behaviour (master prompt and all
+        configured settings) applies to this chat only when its own
+        per-session toggle is ON — it never leaks into other chats.
+        '''
+        doc = await self._session_doc(session_id)
+        rag_on = bool(doc.get('rag_enabled', True)) if doc else True
+        behaviour_on = bool(doc.get('behaviour_enabled', False)) if doc else False
+        disabled = await self._session_disabled_tools(session_id)
+        if rag_on:
+            disabled = set(disabled) | WEB_TOOL_GROUPS
+        return disabled, rag_on, behaviour_on
+
+    async def _tool_toggle_state(self, sid: str) -> dict:
+        doc = await self._session_doc(sid)
+        session = {'rag': bool(doc.get('rag_enabled', True)) if doc else True,
+                   'web': bool(doc.get('web_enabled', True)) if doc else True,
+                   'behaviour': bool(doc.get('behaviour_enabled', False))
+                   if doc else False}
+        new_user = {'rag': True, 'web': False}
+        try:
+            raw = await self.db.get_meta('new_user_tool_defaults')
+            data = json.loads(raw) if raw else {}
+            if isinstance(data, dict):
+                new_user = {'rag': bool(data.get('rag', True)),
+                            'web': bool(data.get('web', False))}
+        except (TypeError, ValueError):
+            pass
+        return {'session_id': sid, 'session': session,
+                'new_user': new_user, 'effective': dict(session)}
+
+    async def chat_tool_toggles(self, request):
+        if request.method == 'GET':
+            sid = str(request.query.get('session') or 'main')
+            if sid != 'main' and not await self._session_doc(sid):
+                return self._fail('Session not found', 404)
+            return self._ok(**await self._tool_toggle_state(sid))
+        body = await self._json(request)
+        scope = str(body.get('scope') or '').strip()
+        key = str(body.get('key') or '').strip()
+        if scope not in ('session', 'new_user') \
+                or key not in ('rag', 'web', 'behaviour'):
+            return self._fail('scope and key (rag/web/behaviour) are required')
+        if key == 'behaviour' and scope != 'session':
+            return self._fail('Bot Behaviour toggle is per chat session only')
+        enabled = bool(body.get('enabled'))
+        sid = str(body.get('session_id') or 'main')
+        if scope == 'session':
+            if not await self._session_doc(sid):
+                return self._fail('Session not found', 404)
+            await self.db.collection(self.CHAT_SESSIONS).update_one(
+                {'_id': sid}, {'$set': {f'{key}_enabled': enabled}})
+        else:  # new_user defaults for brand-new Telegram users
+            defaults = {'rag': True, 'web': False}
+            try:
+                current = json.loads(
+                    await self.db.get_meta('new_user_tool_defaults') or '{}')
+                if isinstance(current, dict):
+                    defaults.update({k: bool(current.get(k, v))
+                                     for k, v in defaults.items()})
+            except (TypeError, ValueError):
+                pass
+            defaults[key] = enabled
+            await self.db.set_meta(
+                'new_user_tool_defaults', json.dumps(defaults))
+        return self._ok(**await self._tool_toggle_state(sid))
+
+    # ---- InvokeAI local image generation (dynamic discovery) ----
+    # No endpoints or credentials are hardcoded: the server URL is
+    # configurable in the Images settings, the API surface is discovered
+    # from the server's own OpenAPI document, and generation runs through
+    # a txt2img workflow template taken from the server itself.
+
+    INVOKEAI_DEFAULT_URL = 'http://127.0.0.1:9090'
+    GENERATED_IMAGES = 'generated_images'
+    CAMPAIGNS = 'campaigns'
+    # Campaign Studio pipeline phases, in execution order.
+    CAMPAIGN_PHASES = ('understand', 'research', 'text', 'visual',
+                       'image', 'compile')
+    CAMPAIGN_PHASE_LABELS = {
+        'understand': 'Understanding Request',
+        'research': 'RAG & Research',
+        'text': 'Promotional Text Generation',
+        'visual': 'Visual Prompt Engineering',
+        'image': 'Image Generation',
+        'compile': 'Final Compilation',
+    }
+
+    def _invokeai_session(self):
+        if self._invokeai_client is None or self._invokeai_client.closed:
+            self._invokeai_client = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=180))
+        return self._invokeai_client
+
+    @staticmethod
+    def _parse_invokeai_spec(spec) -> dict | None:
+        paths = (spec or {}).get('paths') or {}
+        if not paths:
+            return None
+
+        def find(method, predicate, prefer=()):
+            cands = sorted(p for p, ops in paths.items()
+                           if method in (ops or {}) and predicate(p))
+            if not cands:
+                return None
+            for pref in prefer:
+                hits = [p for p in cands if pref in p]
+                if hits:
+                    return hits[0]
+            return cands[0]
+
+        generate = (find('post', lambda p: 'enqueue_batch' in p)
+                    or find('post', lambda p: 'invoke' in p and 'image' in p))
+        queue_item = (
+            find('get', lambda p: '/queue/' in p and '/i/' in p,
+                 prefer=('{item_id}',))
+            or find('get', lambda p: 'queue' in p and '{item_id}' in p))
+        queue_summary = find(
+            'get',
+            lambda p: 'queue' in p and 'status' in p and p.count('{') <= 1)
+        # The bare /images/i/{image_name} endpoint returns metadata JSON;
+        # the binary lives under the /full suffix on this server family.
+        image = (find('get', lambda p: '/images/i/' in p
+                      and p.rstrip('/').endswith('/full'))
+                 or find('get', lambda p: '/images/i/' in p)
+                 or find('get', lambda p: 'images' in p and '{image_name}' in p))
+        workflows = find('get', lambda p: p.rstrip('/').endswith('/workflows'))
+        workflow_detail = find('get', lambda p: '/workflows/i/' in p)
+        models_path = find('get', lambda p: p.rstrip('/').endswith('/models'))
+        model_id_fields: list[str] = []
+        mi_schema = ((((spec.get('components') or {}).get('schemas') or {})
+                      .get('ModelIdentifier')) or {})
+        for sub in [mi_schema] + list(mi_schema.get('allOf') or []):
+            props = (sub.get('properties') or {}) if isinstance(sub, dict) else {}
+            for k in props:
+                if k not in model_id_fields:
+                    model_id_fields.append(k)
+        schemes = (((spec.get('components') or {}).get('securitySchemes'))
+                   or {})
+        required = bool(spec.get('security')) or any(
+            isinstance(op, dict) and 'security' in op
+            for ops in paths.values() if isinstance(ops, dict)
+            for op in ops.values())
+        return {'generate': generate, 'queue_item': queue_item,
+                'queue_summary': queue_summary, 'image': image,
+                'workflows': workflows, 'workflow_detail': workflow_detail,
+                'models': models_path, 'model_id_fields': model_id_fields,
+                'auth_schemes': schemes, 'auth_required': required}
+
+    async def _invokeai_discover(self, base: str) -> dict | None:
+        now = time.time()
+        cached = self._invokeai_disc_cache.get(base)
+        if cached and now - cached[0] < 60:
+            return cached[1]
+        disc = None
+        session = self._invokeai_session()
+        for suffix in ('/openapi.json', '/api/openapi.json'):
+            try:
+                async with session.get(
+                        base.rstrip('/') + suffix,
+                        timeout=aiohttp.ClientTimeout(total=6)) as resp:
+                    if resp.status == 200:
+                        spec = await resp.json(content_type=None)
+                        disc = self._parse_invokeai_spec(spec)
+                        if disc:
+                            break
+            except Exception:
+                continue
+        self._invokeai_disc_cache[base] = (now, disc)
+        return disc
+
+    async def _invokeai_auth_headers(self, disc) -> dict:
+        token = (await self.db.get_meta('invokeai_auth_token') or '').strip()
+        if not token:
+            return {}
+        for scheme in ((disc or {}).get('auth_schemes') or {}).values():
+            if isinstance(scheme, dict) and scheme.get('type') == 'apiKey' \
+                    and scheme.get('name'):
+                return {scheme['name']: token}
+        return {'Authorization': f'Bearer {token}'}
+
+    async def _invokeai_resolve(self):
+        configured = (
+            await self.db.get_meta('invokeai_server_url') or '').strip().rstrip('/')
+        bases = [configured] if configured else [self.INVOKEAI_DEFAULT_URL]
+        for base in bases:
+            disc = await self._invokeai_discover(base)
+            if disc:
+                return base, disc, configured
+        return (configured or self.INVOKEAI_DEFAULT_URL), None, configured
+
+    async def _invokeai_call(self, base, disc, method, path,
+                             json_body=None, timeout=30):
+        session = self._invokeai_session()
+        headers = await self._invokeai_auth_headers(disc)
+        async with session.request(
+                method, base.rstrip('/') + path, json=json_body,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
+            text = await resp.text()
+            try:
+                data = json.loads(text) if text else {}
+            except (TypeError, ValueError):
+                data = {'detail': text[:300]}
+            return resp.status, data
+
+    @staticmethod
+    def _upstream_error(data, status: int) -> str:
+        if isinstance(data, dict):
+            detail = data.get('detail') or data.get('error') \
+                or data.get('message')
+            if isinstance(detail, str) and detail:
+                return detail[:300]
+            if detail:
+                return str(detail)[:300]
+        return f'HTTP {status}'
+
+    @staticmethod
+    def _fill_path(template: str, **params) -> str:
+        def repl(m):
+            name = m.group(1)
+            value = params.get(name, 'default' if name == 'queue_id' else '')
+            return quote(str(value), safe='')
+        return re.sub(r'\{(\w+)\}', repl, template)
+
+    @staticmethod
+    def _extract_job_state(payload) -> dict:
+        '''Normalize any InvokeAI queue-item payload to a compact state.'''
+        state = ''
+        progress = None
+        error = ''
+        images: list[str] = []
+        stack = [payload]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, dict):
+                for k, v in cur.items():
+                    if k in ('status', 'state') and isinstance(v, str) \
+                            and v and not state:
+                        state = v
+                    elif k == 'progress' and isinstance(v, (int, float)) \
+                            and progress is None:
+                        progress = float(v) / 100.0 if v > 1 else float(v)
+                    elif k == 'image_name' and isinstance(v, str) \
+                            and v not in images:
+                        images.append(v)
+                    elif k in ('error', 'error_message', 'failure_reason') \
+                            and isinstance(v, str) and v and not error:
+                        error = v
+                    stack.append(v)
+            elif isinstance(cur, list):
+                stack.extend(cur)
+        upper = state.upper()
+        if any(s in upper for s in ('COMPLET', 'SUCCEED', 'SUCCESS', 'DONE')):
+            status = 'completed'
+        elif any(s in upper for s in ('FAIL', 'ERROR', 'CANCEL')):
+            status = 'failed'
+        else:
+            status = 'running'
+        return {'status': status, 'raw_status': state,
+                'progress': progress, 'images': images, 'error': error}
+
+    @staticmethod
+    def _find_graph(obj):
+        if isinstance(obj, dict):
+            if isinstance(obj.get('nodes'), (dict, list)) and 'edges' in obj:
+                return obj
+            for v in obj.values():
+                found = DashboardServer._find_graph(v)
+                if found:
+                    return found
+        elif isinstance(obj, list):
+            for v in obj:
+                found = DashboardServer._find_graph(v)
+                if found:
+                    return found
+        return None
+
+    @staticmethod
+    def _clamp_image_dim(value, default: int = 1024) -> int:
+        '''One image dimension: int, clamped 256–2048, multiple of 8
+        (latent codecs need divisible sizes).'''
+        try:
+            v = int(value)
+        except (TypeError, ValueError):
+            return default
+        v = max(256, min(2048, v))
+        return max(256, (v + 4) // 8 * 8)
+
+    @classmethod
+    def _image_size(cls, body: dict) -> tuple:
+        '''Requested output size from a generate body: explicit
+        width/height win, then a "WxH" size string, else 1024×1024.'''
+        width = cls._clamp_image_dim((body or {}).get('width'))
+        height = cls._clamp_image_dim((body or {}).get('height'))
+        raw = str((body or {}).get('size') or '').strip().casefold()
+        if 'x' in raw and (body or {}).get('width') is None \
+                and (body or {}).get('height') is None:
+            try:
+                w_raw, h_raw = raw.split('x', 1)
+                width = cls._clamp_image_dim(w_raw.strip())
+                height = cls._clamp_image_dim(h_raw.strip())
+            except Exception:
+                pass
+        return width, height
+
+    @staticmethod
+    def _adapt_invoke_graph(graph: dict, prompt: str,
+                            negative: str = '', width: int = 1024,
+                            height: int = 1024) -> dict:
+        '''Normalize a workflow graph to the enqueue API format and apply
+        the caller's prompt/negative/seed.
+
+        Saved workflows use the frontend format (nodes as a list of
+        invocation wrappers with data.inputs field descriptors), while
+        enqueue_batch expects API format (nodes as a dict of flat
+        invocation objects, edges with node_id/field connections).
+        API-format graphs pass through unchanged apart from the fields
+        substituted below.
+        '''
+        adapted = json.loads(json.dumps(graph))
+        raw_nodes = adapted.get('nodes') or {}
+        entries = (raw_nodes.values() if isinstance(raw_nodes, dict)
+                   else raw_nodes if isinstance(raw_nodes, list) else [])
+        nodes = {}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            data = entry.get('data')
+            if isinstance(data, dict) and 'inputs' in data \
+                    and 'type' in data:
+                node = {'id': entry.get('id') or data.get('id'),
+                        'type': data['type']}
+                for fname, fval in (data.get('inputs') or {}).items():
+                    if isinstance(fval, dict) and 'value' in fval:
+                        node[fname] = fval['value']
+                    elif not isinstance(fval, dict):
+                        node[fname] = fval
+            else:
+                node = {k: v for k, v in entry.items()
+                        if k not in ('position', 'selected', 'measured',
+                                     'dragging', 'width', 'height', 'data')}
+            if not node.get('id') or not node.get('type'):
+                continue
+            nodes[node['id']] = node
+        edges = []
+        for e in adapted.get('edges') or []:
+            if not isinstance(e, dict) or e.get('type') == 'collapsed':
+                # Collapsed frontend edges carry no handles and duplicate
+                # the explicit default edges — the API rejects their
+                # empty destination field, so they are not converted.
+                continue
+            src, dst = e.get('source'), e.get('destination') or e.get('target')
+            if isinstance(src, dict) and isinstance(dst, dict):
+                edges.append({'source': src, 'destination': dst})
+                continue
+            if src and dst:
+                edges.append({
+                    'source': {
+                        'node_id': str(src),
+                        'field': (e.get('sourceHandle')
+                                  or e.get('sourceField') or 'value')},
+                    'destination': {
+                        'node_id': str(dst),
+                        'field': (e.get('targetHandle')
+                                  or e.get('targetField') or '')}})
+        result = {'id': adapted.get('id') or 'graph',
+                  'nodes': nodes, 'edges': edges}
+        # Identify positive/negative conditioning producers from edges so
+        # prompts wired through string nodes land in the right place.
+        positive_compels = set()
+        negative_compels = set()
+        for e in edges:
+            dest = e.get('destination') or {}
+            src_id = (e.get('source') or {}).get('node_id')
+            if dest.get('field') == 'positive_conditioning':
+                positive_compels.add(src_id)
+            elif dest.get('field') == 'negative_conditioning':
+                negative_compels.add(src_id)
+        for e in edges:
+            dest = e.get('destination') or {}
+            if dest.get('field') != 'prompt':
+                continue
+            producer = nodes.get((e.get('source') or {}).get('node_id'))
+            if not isinstance(producer, dict):
+                continue
+            pfields = producer.get('fields') if isinstance(
+                producer.get('fields'), dict) else producer
+            if not isinstance(pfields.get('value'), str):
+                continue
+            if dest.get('node_id') in negative_compels:
+                pfields['value'] = negative or ''
+            elif dest.get('node_id') in positive_compels:
+                pfields['value'] = prompt
+        positive_set = False
+        for nid, node in nodes.items():
+            fields = node.get('fields') if isinstance(
+                node.get('fields'), dict) else node
+            label = f"{node.get('type', '')} {nid}".casefold()
+            if 'negative_prompt' in fields:
+                fields['negative_prompt'] = negative or ''
+            if 'prompt' in fields and isinstance(fields.get('prompt'), str):
+                if nid in negative_compels or 'neg' in label:
+                    fields['prompt'] = negative or ''
+                elif nid in positive_compels or not positive_set:
+                    fields['prompt'] = prompt
+                    positive_set = True
+            if isinstance(fields.get('seed'), int):
+                fields['seed'] = secrets.randbelow(2 ** 31)
+            # Output size: set existing width/height fields; noise and
+            # txt2img/img2img nodes carry the canvas size even when the
+            # frontend graph omits the (default) values.
+            if isinstance(fields.get('width'), int) \
+                    or ('width' not in fields and (
+                        'noise' in label and 'denoise' not in label
+                        or 'txt2img' in label or 'img2img' in label)):
+                fields['width'] = width
+            if isinstance(fields.get('height'), int) \
+                    or ('height' not in fields and (
+                        'noise' in label and 'denoise' not in label
+                        or 'txt2img' in label or 'img2img' in label)):
+                fields['height'] = height
+            size_field = fields.get('size')
+            if isinstance(size_field, dict):
+                if 'width' in size_field:
+                    size_field['width'] = width
+                if 'height' in size_field:
+                    size_field['height'] = height
+        return result
+
+    @staticmethod
+    def _workflow_prefer_for_base(conf_base: str) -> tuple:
+        '''Saved-workflow template names matching a model family, so a
+        FLUX-configured server picks the FLUX template (not SDXL).'''
+        b = str(conf_base or '').casefold().replace('_', '-')
+        if b.startswith('flux'):
+            return ('text to image - flux',)
+        if b.startswith('sd3'):
+            return ('text to image - sd3.5',)
+        if b.startswith('sdxl'):
+            return ('text to image - sdxl',)
+        if b.startswith('cogview'):
+            return ('text to image - cogview4',)
+        return ()
+
+    async def _invokeai_workflow_graph(self, base, disc, prefer=()):
+        '''(graph, error_code) from the server's own saved workflows.
+        `prefer` holds exact template names for the configured model
+        family (e.g. FLUX) and wins over the generic SDXL-first order.'''
+        list_path = disc.get('workflows')
+        if not list_path:
+            return None, 'none'
+        try:
+            status, data = await self._invokeai_call(
+                base, disc, 'GET', list_path, timeout=15)
+        except Exception:
+            return None, 'error'
+        if status in (401, 403):
+            return None, 'auth'
+        if status >= 400:
+            return None, 'error'
+        items = []
+        if isinstance(data, list):
+            items = [x for x in data if isinstance(x, dict)]
+        elif isinstance(data, dict):
+            for k in ('workflows', 'items', 'results', 'data'):
+                if isinstance(data.get(k), list):
+                    items = [x for x in data[k] if isinstance(x, dict)]
+                    break
+        if not items:
+            return None, 'none'
+        picked = None
+        for exact in tuple(prefer) + ('text to image - sdxl', 'text to image - sd1.5'):
+            picked = next(
+                (i for i in items
+                 if (i.get('name') or '').strip().casefold() == exact), None)
+            if picked:
+                break
+        if not picked:
+            for pref in ('txt2img', 'text-to-image', 'text to image',
+                         'stable diffusion', 'default'):
+                for item in items:
+                    label = f"{item.get('name', '')} {item.get('id', '')}".casefold()
+                    if pref in label and 'control' not in label \
+                            and 'lora' not in label \
+                            and 'prompt from file' not in label:
+                        picked = item
+                        break
+                if picked:
+                    break
+        picked = picked or items[0]
+        graph = self._find_graph(picked)
+        if graph is None and disc.get('workflow_detail'):
+            wid = picked.get('id') or picked.get('workflow_id')
+            if wid:
+                try:
+                    st2, data2 = await self._invokeai_call(
+                        base, disc, 'GET',
+                        self._fill_path(disc['workflow_detail'],
+                                        workflow_id=wid), timeout=15)
+                except Exception:
+                    return None, 'error'
+                if st2 in (401, 403):
+                    return None, 'auth'
+                if st2 < 400:
+                    graph = self._find_graph(data2)
+        return graph, (None if graph else 'none')
+
+    @staticmethod
+    def _gallery_view(doc: dict) -> dict:
+        rid = str(doc.get('_id'))
+        return {'id': rid, 'job_id': doc.get('job_id') or '',
+                'image_name': doc.get('image_name') or '',
+                'prompt': doc.get('prompt') or '',
+                'negative_prompt': doc.get('negative_prompt') or '',
+                'width': doc.get('width'), 'height': doc.get('height'),
+                'created_at': _json_safe(doc.get('created_at')),
+                'url': f'/api/images/file/{quote(rid, safe="")}'}
+
+    async def _persist_generated(self, base, job_key, prompt, negative,
+                                 image_names, width=None,
+                                 height=None) -> list:
+        coll = self.db.collection(self.GENERATED_IMAGES)
+        views = []
+        for name in image_names:
+            doc = await coll.find_one(
+                {'job_id': job_key, 'image_name': name})
+            if not doc:
+                rid = secrets.token_hex(8)
+                while await coll.find_one({'_id': rid}):
+                    rid = secrets.token_hex(8)
+                doc = {'_id': rid, 'job_id': job_key, 'image_name': name,
+                       'prompt': prompt, 'negative_prompt': negative,
+                       'width': width, 'height': height,
+                       'base_url': base,
+                       'created_at': datetime.now(timezone.utc)}
+                await coll.insert_one(doc)
+            views.append(self._gallery_view(doc))
+        return views
+
+    async def images_status(self, request):
+        base, disc, configured = await self._invokeai_resolve()
+        token = (await self.db.get_meta('invokeai_auth_token') or '').strip()
+        data = {'connected': bool(disc), 'server_url': configured,
+                'base_url': base if disc else None,
+                'auth_required': bool(disc and disc.get('auth_required')),
+                'auth_configured': bool(token),
+                'image_model': (await self.db.get_meta(
+                    'invokeai_image_model') or '').strip(),
+                'endpoints': ({k: disc.get(k) for k in (
+                    'generate', 'queue_item', 'image', 'workflows')}
+                    if disc else {}),
+                'reachable': bool(disc), 'authenticated': None,
+                'auth_failed': False,
+                'queue': None, 'error': None}
+        if not disc:
+            data['error'] = (
+                f'InvokeAI server not reachable at {base}. Make sure '
+                'InvokeAI is running locally, check the server URL in '
+                'Settings → Image generation (InvokeAI), then retry.')
+            data['authenticated'] = False
+            return self._ok(**data)
+        # "Live" must mean usable, not merely reachable: the public
+        # OpenAPI document answers even when every real API call is
+        # rejected (401). Probe an authenticated endpoint (workflows
+        # list, then queue summary) and only report connected when
+        # that probe actually succeeds.
+        probe_ok = None
+        auth_failed = False
+        probe_paths = []
+        if disc.get('workflows'):
+            probe_paths.append(disc['workflows'])
+        if disc.get('queue_summary'):
+            probe_paths.append(self._fill_path(
+                disc['queue_summary'], queue_id='default'))
+        for probe_path in probe_paths:
+            try:
+                st, _qd = await self._invokeai_call(
+                    base, disc, 'GET', probe_path, timeout=8)
+            except Exception:
+                continue
+            if st < 400:
+                probe_ok = True
+                break
+            if st in (401, 403):
+                probe_ok = False
+                auth_failed = True
+                break
+        if probe_ok is None:
+            # No probeable endpoint discovered: only a no-auth server
+            # may report live; an unverifiable auth server must not
+            # show a fake Live.
+            probe_ok = not disc.get('auth_required')
+        data['connected'] = bool(probe_ok)
+        data['authenticated'] = bool(probe_ok)
+        data['auth_failed'] = auth_failed
+        if not probe_ok:
+            data['error'] = (
+                'InvokeAI server is reachable but authentication failed — '
+                'set a valid API token in Settings → Image generation '
+                '(InvokeAI), then retry.' if auth_failed else
+                f'InvokeAI API probe failed at {base}. '
+                'Check the server, then retry.')
+            return self._ok(**data)
+        if disc.get('queue_summary'):
+            try:
+                st, qd = await self._invokeai_call(
+                    base, disc, 'GET',
+                    self._fill_path(disc['queue_summary'],
+                                    queue_id='default'), timeout=8)
+                if st < 400 and isinstance(qd, dict):
+                    data['queue'] = {
+                        k: qd[k] for k in qd
+                        if isinstance(qd.get(k), (int, float))} or None
+            except Exception:
+                pass
+        return self._ok(**data)
+
+    async def images_settings(self, request):
+        body = await self._json(request)
+        # Partial saves must never clear fields they did not send: only
+        # write a setting when its key is present (and, for the token,
+        # non-blank — the form's token field is always blank after a save).
+        if 'server_url' in body:
+            url = str(body.get('server_url') or '').strip().rstrip('/')
+            if url and not url.startswith(('http://', 'https://')):
+                return self._fail('Server URL must start with http:// or https://')
+            await self.db.set_meta('invokeai_server_url', url)
+        token_in = str(body.get('auth_token') or '').strip()
+        if token_in:
+            await self.db.set_meta('invokeai_auth_token', token_in)
+        if 'image_model' in body:
+            await self.db.set_meta(
+                'invokeai_image_model',
+                str(body.get('image_model') or '').strip())
+        self._invokeai_disc_cache.clear()
+        token = (await self.db.get_meta('invokeai_auth_token') or '').strip()
+        return self._ok(
+            server_url=(await self.db.get_meta(
+                'invokeai_server_url') or '').strip(),
+            auth_configured=bool(token),
+            image_model=(await self.db.get_meta(
+                'invokeai_image_model') or '').strip())
+
+    async def _invokeai_models_list(self, base, disc) -> list:
+        '''Main models installed on the InvokeAI server (best effort).'''
+        path = (disc or {}).get('models')
+        if not path:
+            return []
+        try:
+            status, data = await self._invokeai_call(
+                base, disc, 'GET', path, timeout=15)
+        except Exception:
+            return []
+        if status >= 400:
+            return []
+        items = data if isinstance(data, list) else []
+        if isinstance(data, dict):
+            for k in ('models', 'items', 'results', 'data'):
+                if isinstance(data.get(k), list):
+                    items = data[k]
+                    break
+        return [m for m in items if isinstance(m, dict)]
+
+    async def _apply_configured_model(self, base, disc, graph) -> dict:
+        '''Fill empty model-loader fields from the server's installed
+        models: the operator-configured image model first, then the
+        first main model matching the loader's family. Nothing about
+        the model is hardcoded — keys come from the server's own
+        models list and the discovered ModelIdentifier schema.'''
+        loaders = []
+        for node in (graph.get('nodes') or {}).values():
+            if not isinstance(node, dict):
+                continue
+            fields = node.get('fields') if isinstance(
+                node.get('fields'), dict) else node
+            is_loader = 'model_loader' in str(
+                node.get('type', '')).casefold()
+            if (is_loader or 'model' in fields) \
+                    and not fields.get('model'):
+                loaders.append((node, fields))
+        if not loaders:
+            return graph
+        models = await self._invokeai_models_list(base, disc)
+        if not models:
+            return graph
+        mains = [m for m in models
+                 if str(m.get('type') or 'main') == 'main'] or models
+        configured = (
+            await self.db.get_meta('invokeai_image_model') or '').strip()
+        target = next((m for m in mains
+                       if configured and str(m.get('key')) == configured),
+                      None)
+        if target is None:
+            fam = ''
+            lt = str(loaders[0][0].get('type', '')).casefold().replace('-', '').replace('_', '')
+            for token, bases in (('sdxl', ('sdxl',)),
+                                 ('sd3', ('sd3', 'stable-diffusion-3')),
+                                 ('flux', ('flux',)),
+                                 ('zimage', ('z-image', 'z_image')),
+                                 ('wan', ('wan',))):
+                if token in lt:
+                    fam = bases
+                    break
+            target = next(
+                (m for m in mains
+                 if str(m.get('base') or '').casefold() in fam), None) \
+                if fam else None
+            target = target or mains[0]
+        id_fields = (disc.get('model_id_fields') or []) if disc else []
+        if not id_fields:
+            id_fields = ['key', 'hash', 'name', 'type', 'base', 'format',
+                         'description', 'subfolder']
+        ident = {k: target[k] for k in id_fields if k in target}
+        if not ident:
+            ident = dict(target)
+        for _node, fields in loaders:
+            fields['model'] = dict(ident)
+            lt = str(_node.get('type', '')).casefold()
+            if 'zimage' in lt.replace('-', '').replace('_', ''):
+                enc = self._zimage_encoder(models)
+                vae = next(
+                    (m for m in models
+                     if str(m.get('type') or '').casefold() == 'vae'), None)
+                if enc:
+                    fields['qwen3_encoder_model'] = {
+                        k: enc[k] for k in id_fields if k in enc} or dict(enc)
+                if vae:
+                    fields['vae_model'] = {
+                        k: vae[k] for k in id_fields if k in vae} or dict(vae)
+        return graph
+
+    @staticmethod
+    def _zimage_encoder(models):
+        '''The Qwen3 text encoder Z-Image conditions on. Servers may also
+        carry a Qwen3-VL encoder (for VL pipelines), which Z-Image
+        rejects — so match the exact qwen3_encoder type first.'''
+        def mtype(m):
+            return str(m.get('type') or '').casefold()
+
+        exact = next((m for m in models or []
+                      if isinstance(m, dict) and mtype(m) == 'qwen3_encoder'),
+                     None)
+        if exact is not None:
+            return exact
+        return next((m for m in models or []
+                     if isinstance(m, dict) and 'qwen3' in mtype(m)
+                     and 'encoder' in mtype(m) and 'vl' not in mtype(m)),
+                    None)
+
+    @staticmethod
+    def _build_zimage_graph(models: list, prompt: str, negative: str,
+                            id_fields: list | None = None,
+                            configured_key: str = '',
+                            width: int = 1024,
+                            height: int = 1024) -> dict | None:
+        '''Minimal Z-Image txt2img graph built from the server's own
+        installed models (main + Qwen3 encoder + VAE). Used when the
+        selected/installed main model is a Z-Image model, for which
+        InvokeAI ships no saved workflow template. Node types are the
+        server's z_image_* invocation tags (verified against its
+        OpenAPI schemas and live enqueue).'''
+        def is_zimage(m):
+            return str(m.get('base') or '').casefold().replace(
+                '_', '-').startswith('z-image')
+
+        mains = [m for m in models or [] if isinstance(m, dict)
+                 and str(m.get('type') or 'main') == 'main']
+        main = next((m for m in mains
+                     if configured_key
+                     and str(m.get('key')) == configured_key
+                     and is_zimage(m)), None) \
+            or next((m for m in mains if is_zimage(m)), None)
+        if main is None:
+            return None
+        enc = DashboardServer._zimage_encoder(models or [])
+        vae = next((m for m in models or []
+                    if isinstance(m, dict)
+                    and str(m.get('type') or '').casefold() == 'vae'), None)
+        fields = id_fields or []
+
+        def ident(m):
+            if not m:
+                return None
+            out = {k: m[k] for k in fields if k in m}
+            if not out:
+                out = {k: m[k] for k in ('key', 'hash', 'name', 'type',
+                                         'base', 'format', 'description',
+                                         'subfolder') if k in m}
+            return out
+
+        loader = {'id': 'loader', 'type': 'z_image_model_loader',
+                  'model': ident(main)}
+        if enc:
+            loader['qwen3_encoder_model'] = ident(enc)
+            loader['qwen3_source_model'] = ident(enc)
+        if vae:
+            loader['vae_model'] = ident(vae)
+        nodes = {
+            'loader': loader,
+            'enc_pos': {'id': 'enc_pos', 'type': 'z_image_text_encoder',
+                        'prompt': prompt},
+            'enc_neg': {'id': 'enc_neg', 'type': 'z_image_text_encoder',
+                        'prompt': negative or ''},
+            'denoise': {'id': 'denoise', 'type': 'z_image_denoise',
+                        'steps': 8, 'guidance_scale': 1.0,
+                        'seed': secrets.randbelow(2 ** 31),
+                        'width': width, 'height': height,
+                        'scheduler': 'euler', 'add_noise': True},
+            'l2i': {'id': 'l2i', 'type': 'z_image_l2i'},
+            'save': {'id': 'save', 'type': 'save_image'},
+        }
+
+        def edge(sid, sfield, did, dfield):
+            return {'source': {'node_id': sid, 'field': sfield},
+                    'destination': {'node_id': did, 'field': dfield}}
+
+        edges = [
+            edge('loader', 'qwen3_encoder', 'enc_pos', 'qwen3_encoder'),
+            edge('loader', 'qwen3_encoder', 'enc_neg', 'qwen3_encoder'),
+            edge('enc_pos', 'conditioning', 'denoise', 'positive_conditioning'),
+            edge('enc_neg', 'conditioning', 'denoise', 'negative_conditioning'),
+            edge('loader', 'transformer', 'denoise', 'transformer'),
+            edge('loader', 'vae', 'denoise', 'vae'),
+            edge('loader', 'vae', 'l2i', 'vae'),
+            edge('denoise', 'latents', 'l2i', 'latents'),
+            edge('l2i', 'image', 'save', 'image'),
+        ]
+        return {'id': 'sirchatalot-zimage', 'nodes': nodes, 'edges': edges}
+
+    @staticmethod
+    def _build_flux3_graph(models: list, prompt: str, negative: str,
+                           id_fields: list | None = None,
+                           configured_key: str = '',
+                           width: int = 1024,
+                           height: int = 1024) -> dict | None:
+        '''Minimal FLUX.3 (Klein) txt2img graph from the server's own
+        installed models: flux3 main + Qwen3-VL encoder + the flux2-base
+        VAE (FLUX.3 rejects other VAE bases, and its VAE must be decoded
+        with flux2_vae_decode). Used when the configured/installed main
+        model is FLUX.3 — the saved FLUX.1 template cannot drive it (its
+        loader demands separate T5/CLIP encoders). Node tags verified
+        against the server's OpenAPI schemas and a live enqueue.'''
+        def is_flux3(m):
+            return str(m.get('base') or '').casefold().replace(
+                '_', '-').startswith('flux3')
+
+        mains = [m for m in models or [] if isinstance(m, dict)
+                 and str(m.get('type') or 'main') == 'main']
+        main = next((m for m in mains
+                     if configured_key
+                     and str(m.get('key')) == configured_key
+                     and is_flux3(m)), None) \
+            or next((m for m in mains if is_flux3(m)), None)
+        if main is None:
+            return None
+        vl_enc = next((m for m in models or []
+                       if isinstance(m, dict)
+                       and str(m.get('type') or '').casefold()
+                       == 'qwen3_vl_encoder'), None)
+        if vl_enc is None:
+            return None
+        vae = next((m for m in models or []
+                    if isinstance(m, dict)
+                    and str(m.get('type') or '').casefold() == 'vae'
+                    and str(m.get('base') or '').casefold().replace(
+                        '_', '-') == 'flux2'), None) \
+            or next((m for m in models or []
+                     if isinstance(m, dict)
+                     and str(m.get('type') or '').casefold() == 'vae'), None)
+        fields = id_fields or []
+
+        def ident(m):
+            if not m:
+                return None
+            out = {k: m[k] for k in fields if k in m}
+            if not out:
+                out = {k: m[k] for k in ('key', 'hash', 'name', 'type',
+                                         'base', 'format', 'description',
+                                         'subfolder') if k in m}
+            return out
+
+        def dim16(v):
+            # flux3_denoise width/height must be multiples of 16.
+            return max(256, (int(v) + 8) // 16 * 16)
+
+        loader = {'id': 'loader', 'type': 'flux3_model_loader',
+                  'model': ident(main),
+                  'qwen3_vl_encoder_model': ident(vl_enc)}
+        if vae:
+            loader['vae_model'] = ident(vae)
+        nodes = {
+            'loader': loader,
+            'enc_pos': {'id': 'enc_pos', 'type': 'flux3_text_encoder',
+                        'prompt': prompt},
+            'enc_neg': {'id': 'enc_neg', 'type': 'flux3_text_encoder',
+                        'prompt': negative or ''},
+            'denoise': {'id': 'denoise', 'type': 'flux3_denoise',
+                        'steps': 8, 'cfg_scale': 1.0,
+                        'seed': secrets.randbelow(2 ** 31),
+                        'width': dim16(width), 'height': dim16(height),
+                        'add_noise': True},
+            'vdecode': {'id': 'vdecode', 'type': 'flux2_vae_decode'},
+            'save': {'id': 'save', 'type': 'save_image'},
+        }
+
+        def edge(sid, sfield, did, dfield):
+            return {'source': {'node_id': sid, 'field': sfield},
+                    'destination': {'node_id': did, 'field': dfield}}
+
+        edges = [
+            edge('loader', 'qwen3_vl_encoder', 'enc_pos', 'qwen3_vl_encoder'),
+            edge('loader', 'qwen3_vl_encoder', 'enc_neg', 'qwen3_vl_encoder'),
+            edge('enc_pos', 'conditioning', 'denoise', 'positive_conditioning'),
+            edge('enc_neg', 'conditioning', 'denoise', 'negative_conditioning'),
+            edge('loader', 'transformer', 'denoise', 'transformer'),
+            edge('loader', 'vae', 'denoise', 'vae'),
+            edge('loader', 'vae', 'vdecode', 'vae'),
+            edge('denoise', 'latents', 'vdecode', 'latents'),
+            edge('vdecode', 'image', 'save', 'image'),
+        ]
+        return {'id': 'sirchatalot-flux3', 'nodes': nodes, 'edges': edges}
+
+    async def images_models(self, request):
+        base, disc, configured = await self._invokeai_resolve()
+        saved = (await self.db.get_meta('invokeai_image_model') or '').strip()
+        if not disc or not disc.get('models'):
+            return self._ok(
+                models=[], configured_model=saved, base_url=base,
+                error=('InvokeAI server not reachable.' if not disc else
+                       'Models endpoint not discovered on InvokeAI server.'))
+        models = await self._invokeai_models_list(base, disc)
+        mains = [m for m in models
+                 if str(m.get('type') or 'main') == 'main'] or models
+        return self._ok(
+            models=[{'key': str(m.get('key') or ''),
+                     'name': m.get('name') or m.get('key') or '',
+                     'base': m.get('base') or '',
+                     'type': m.get('type') or '',
+                     'format': m.get('format') or ''}
+                    for m in mains],
+            configured_model=saved, base_url=base)
+
+    async def images_generate(self, request):
+        body = await self._json(request)
+        prompt = str(body.get('prompt') or '').strip()
+        if not prompt:
+            return self._fail('Prompt is required')
+        negative = str(body.get('negative_prompt') or '').strip()
+        width, height = self._image_size(body)
+        base, disc, _configured = await self._invokeai_resolve()
+        if not disc:
+            return self._fail(
+                f'InvokeAI server not reachable at {base}. Make sure '
+                'InvokeAI is running locally, check the server URL in '
+                'Settings → Image generation (InvokeAI), then retry.', 502)
+        if not disc.get('generate'):
+            return self._fail(
+                'InvokeAI generation endpoint not found via API discovery '
+                f'on {base}.', 502)
+        graph = None
+        models = await self._invokeai_models_list(base, disc)
+        configured_key = (
+            await self.db.get_meta('invokeai_image_model') or '').strip()
+        conf_model = next(
+            (m for m in models
+             if configured_key and str(m.get('key')) == configured_key),
+            None)
+        conf_base = str(
+            (conf_model or {}).get('base') or '').casefold().replace('_', '-')
+        want_zimage = conf_base.startswith('z-image') or (
+            not configured_key and any(
+                str(m.get('base') or '').casefold().replace('_', '-').startswith('z-image')
+                for m in models if isinstance(m, dict)))
+        want_flux3 = conf_base.startswith('flux3') or (
+            not configured_key and not want_zimage and any(
+                str(m.get('base') or '').casefold().replace('_', '-').startswith('flux3')
+                for m in models if isinstance(m, dict)))
+        if want_flux3:
+            graph = self._build_flux3_graph(
+                models, prompt, negative,
+                disc.get('model_id_fields') or [], configured_key,
+                width, height)
+        if want_zimage and graph is None:
+            graph = self._build_zimage_graph(
+                models, prompt, negative,
+                disc.get('model_id_fields') or [], configured_key,
+                width, height)
+        if graph is None:
+            graph, gerr = await self._invokeai_workflow_graph(
+                base, disc, self._workflow_prefer_for_base(conf_base))
+            if graph is None:
+                if gerr == 'auth':
+                    return self._fail(
+                        'InvokeAI requires authentication — set a valid API '
+                        'token in Settings → Image generation (InvokeAI), then retry.', 502)
+                return self._fail(
+                    'No text-to-image workflow template found on the InvokeAI '
+                    'server. Save a text-to-image workflow in InvokeAI (or set '
+                    'its API token in Settings → Image generation (InvokeAI)), then retry.', 502)
+            graph = self._adapt_invoke_graph(
+                graph, prompt, negative, width, height)
+            graph = await self._apply_configured_model(base, disc, graph)
+        queue_id = 'default'
+        path = self._fill_path(disc['generate'], queue_id=queue_id)
+        try:
+            status, data = await self._invokeai_call(
+                base, disc, 'POST', path,
+                json_body={'batch': {'graph': graph, 'runs': 1}},
+                timeout=60)
+        except Exception as exc:
+            return self._fail(
+                f'Could not reach InvokeAI at {base}: '
+                f'{type(exc).__name__}. Check the server, then retry.', 502)
+        if status >= 400:
+            detail = self._upstream_error(data, status)
+            if status in (401, 403):
+                detail = ('InvokeAI authentication failed — set a valid '
+                          'API token in Settings → Image generation (InvokeAI). ' + detail)
+            return self._fail(f'InvokeAI rejected the request ({status}): {detail}', 502)
+        item_ids = data.get('item_ids') if isinstance(data, dict) else None
+        if not item_ids:
+            return self._fail(
+                'InvokeAI did not return a job id for this generation.', 502)
+        job_key = f'{queue_id}:{item_ids[0]}'
+        now = time.time()
+        for key in [k for k, v in self._invokeai_jobs.items()
+                    if now - v.get('ts', now) > 3600]:
+            self._invokeai_jobs.pop(key, None)
+        self._invokeai_jobs[job_key] = {
+            'prompt': prompt, 'negative_prompt': negative,
+            'width': width, 'height': height,
+            'base_url': base, 'ts': now}
+        return self._ok(job_id=job_key, queue_id=queue_id,
+                        item_id=item_ids[0], width=width, height=height)
+
+    async def images_job(self, request):
+        job_key = str(request.match_info['job_id'])
+        base, disc, _configured = await self._invokeai_resolve()
+        if not disc or not disc.get('queue_item'):
+            return self._fail(
+                'InvokeAI queue status endpoint not found via API '
+                f'discovery on {base}.', 502)
+        queue_id, _, item_id = job_key.partition(':')
+        if not item_id:
+            queue_id, item_id = 'default', queue_id
+        path = self._fill_path(disc['queue_item'], queue_id=queue_id,
+                               item_id=item_id)
+        try:
+            status, data = await self._invokeai_call(
+                base, disc, 'GET', path, timeout=20)
+        except Exception as exc:
+            return self._fail(
+                f'Could not reach InvokeAI at {base}: '
+                f'{type(exc).__name__}. Check the server, then retry.', 502)
+        if status >= 400:
+            detail = self._upstream_error(data, status)
+            if status in (401, 403):
+                detail = ('InvokeAI authentication failed — set a valid '
+                          'API token in Settings → Image generation (InvokeAI). ' + detail)
+            return self._fail(
+                f'InvokeAI status check failed ({status}): {detail}', 502)
+        state = self._extract_job_state(data)
+        images = []
+        if state['status'] == 'completed' and state['images']:
+            meta = self._invokeai_jobs.get(job_key) or {}
+            images = await self._persist_generated(
+                meta.get('base_url') or base, job_key,
+                meta.get('prompt', ''), meta.get('negative_prompt', ''),
+                state['images'], meta.get('width'), meta.get('height'))
+        return self._ok(status=state['status'], progress=state['progress'],
+                        error=state['error'] or None, images=images)
+
+    async def images_gallery(self, request):
+        docs = [doc async for doc in self.db.collection(
+            self.GENERATED_IMAGES).find({}).sort('created_at', -1).limit(200)]
+        return self._ok(images=[self._gallery_view(d) for d in docs])
+
+    async def images_delete(self, request):
+        '''Remove a generated image from the dashboard gallery/feed.
+
+        Only the dashboard record is deleted; the source file stays on the
+        InvokeAI server. Already-staged broadcast media keep their own
+        copied bytes, so they are unaffected.'''
+        rid = str(request.match_info['rid'])
+        coll = self.db.collection(self.GENERATED_IMAGES)
+        doc = await coll.find_one({'_id': rid})
+        if not doc:
+            return self._fail('Image not found', 404)
+        await coll.delete_one({'_id': rid})
+        return self._ok(id=rid, deleted=True)
+
+    async def _invokeai_fetch_bytes(self, base, disc, image_name):
+        template = (disc or {}).get('image')
+        if not template:
+            raise RuntimeError('InvokeAI image endpoint not discovered')
+        path = self._fill_path(template, image_name=image_name,
+                               queue_id='default')
+        headers = await self._invokeai_auth_headers(disc)
+        session = self._invokeai_session()
+        for _attempt in range(2):
+            async with session.get(
+                    base.rstrip('/') + path, headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=60)) as resp:
+                if resp.status >= 400:
+                    raise RuntimeError(
+                        f'InvokeAI image fetch failed ({resp.status})')
+                data = await resp.read()
+                ctype = resp.content_type or mimetypes.guess_type(
+                    str(image_name))[0] or 'application/octet-stream'
+                if 'json' in ctype:
+                    # Metadata endpoint: follow its image_url to the binary.
+                    try:
+                        meta = json.loads(data.decode('utf-8', 'replace'))
+                    except Exception as exc:
+                        raise RuntimeError(
+                            'InvokeAI image fetch returned unexpected JSON') from exc
+                    rel = meta.get('image_url') or meta.get('thumbnail_url') \
+                        if isinstance(meta, dict) else None
+                    if rel:
+                        path = '/' + str(rel).lstrip('/')
+                        continue
+                    raise RuntimeError(
+                        'InvokeAI image fetch returned JSON without an image URL')
+                return data, ctype
+        raise RuntimeError('InvokeAI image fetch returned unexpected JSON')
+
+    async def _generated_record(self, rid):
+        return await self.db.collection(self.GENERATED_IMAGES).find_one(
+            {'_id': str(rid)})
+
+    async def images_file(self, request):
+        doc = await self._generated_record(request.match_info['rid'])
+        if not doc:
+            return self._fail('Image not found', 404)
+        base = doc.get('base_url') or ''
+        disc = await self._invokeai_discover(base) if base else None
+        if not disc:
+            base, disc, _c = await self._invokeai_resolve()
+        try:
+            data, ctype = await self._invokeai_fetch_bytes(
+                base, disc, doc.get('image_name') or '')
+        except Exception as exc:
+            return self._fail(str(exc), 502)
+        return web.Response(body=data, content_type=ctype)
+
+    async def images_stage(self, request):
+        doc = await self._generated_record(request.match_info['rid'])
+        if not doc:
+            return self._fail('Image not found', 404)
+        base = doc.get('base_url') or ''
+        disc = await self._invokeai_discover(base) if base else None
+        if not disc:
+            base, disc, _c = await self._invokeai_resolve()
+        try:
+            data, ctype = await self._invokeai_fetch_bytes(
+                base, disc, doc.get('image_name') or '')
+        except Exception as exc:
+            return self._fail(str(exc), 502)
+        filename = str(doc.get('image_name') or 'generated-image').rsplit('/', 1)[-1]
+        kind = 'photo' if ctype.startswith('image/') else 'document'
+        now = time.monotonic()
+        for key, item in list(self._broadcast_media.items()):
+            if now - item.get('ts', now) > 1800:
+                self._broadcast_media.pop(key, None)
+        total = sum(len(item.get('data') or b'')
+                    for item in self._broadcast_media.values())
+        while self._broadcast_media and (
+                len(self._broadcast_media) >= 40
+                or total + len(data) > 96 * 1024 * 1024):
+            key = next(iter(self._broadcast_media))
+            total -= len(self._broadcast_media[key].get('data') or b'')
+            self._broadcast_media.pop(key, None)
+        token = secrets.token_hex(12)
+        self._broadcast_media[token] = {
+            'data': data, 'filename': filename,
+            'content_type': ctype, 'kind': kind, 'ts': now}
+        return self._ok(media_token=token, filename=filename,
+                        content_type=ctype, kind=kind, size=len(data))
 
     async def chat_upload(self, request):
         body = await self._json(request)
+        sid = str(body.get('session_id') or 'main')
+        scope = self._session_scope(sid)
+        if sid != 'main' and not await self._session_doc(sid):
+            return self._fail('Session not found', 404)
         filename = str(body.get('filename', ''))
         if not filename or 'data' not in body:
             return self._fail('filename and data are required')
@@ -629,22 +2222,1265 @@ class DashboardServer:
                     return self._fail(f'Current model ({spec.name}) does not support images')
                 from sirchatalot.tg.utils import resize_image_b64
                 image = await resize_image_b64(raw, self.cfg.chat.image_size)
-                if not image or not await services.chat.add_image(ADMIN_CHAT_USER_ID, image):
+                if not image or not await services.chat.add_image(
+                        ADMIN_CHAT_USER_ID, image, scope=scope):
                     return self._fail('Could not attach this image to chat')
                 return self._ok(filename=filename, attached=True, kind='image')
             text = await services.files_proc.convert_bytes_to_text(raw, filename)
             if not text:
                 return self._fail('Unsupported or unreadable document. Try PDF, DOCX, PPTX, TXT, MD, or CSV.')
+            turn_disabled, turn_grounded, turn_behaviour = \
+                await self._session_turn_tools(sid)
             outcome = await services.chat.process_text(
-                ADMIN_CHAT_USER_ID,
-                f'Please review the attached document “{filename}” and help me with it.\n\n{text[:100000]}')
+                ADMIN_CHAT_USER_ID, scope=scope,
+                disabled_tools=turn_disabled, rag_grounded=turn_grounded,
+                behaviour_enabled=turn_behaviour,
+                text=f'Please review the attached document “{filename}” and help me with it.\n\n{text[:100000]}')
             if outcome is None:
                 return self._fail('The model could not process this document', 502)
+            await self._touch_session(
+                sid, message_count=await self._session_message_count(sid))
             return self._ok(filename=filename, attached=True, kind='document',
                             text=outcome.text)
         except RuntimeError as exc:
             return self._fail(str(exc))
         return self._ok(**info)
+
+    # ---- Campaign Studio (AI promotional campaign pipeline) ----
+    # One idea in -> Qwen orchestrates six phases (understand, research,
+    # text, visual prompt, image, compile) -> editable preview -> approval.
+    # Everything reuses the existing model registry engine, FilesRAG, web
+    # search engine and InvokeAI integration; state lives in MongoDB so a
+    # failed phase can be retried without repeating successful ones.
+
+    def _campaigns_coll(self):
+        return self.db.collection(self.CAMPAIGNS)
+
+    @classmethod
+    def _campaign_new_phases(cls) -> dict:
+        return {name: {'status': 'pending', 'output': None, 'error': '',
+                       'updated_at': None}
+                for name in cls.CAMPAIGN_PHASES}
+
+    async def _campaign_doc(self, cid: str):
+        if not cid:
+            return None
+        return await self._campaigns_coll().find_one({'_id': str(cid)})
+
+    @staticmethod
+    def _campaign_image_url(cid: str, final: dict) -> str:
+        final = final or {}
+        if final.get('image_source') == 'upload':
+            return f'/api/campaigns/{quote(str(cid), safe="")}/image-bytes'
+        if final.get('image_id'):
+            return f'/api/images/file/{quote(str(final["image_id"]), safe="")}'
+        return ''
+
+    def _campaign_view(self, doc: dict, full: bool = True) -> dict:
+        if not doc:
+            return {}
+        final = dict(doc.get('final') or {})
+        view = {
+            'id': str(doc.get('_id')),
+            'prompt': doc.get('prompt') or '',
+            'instructions': doc.get('instructions') or '',
+            'status': doc.get('status') or 'draft',
+            'final': final,
+            'image_url': self._campaign_image_url(str(doc.get('_id')), final),
+            'approved': bool(doc.get('approved_snapshot')),
+            'approved_snapshot': doc.get('approved_snapshot'),
+            'has_reference': bool(doc.get('reference_data')),
+            'has_logo': bool(doc.get('logo_data')),
+            'reference_url': (f'/api/campaigns/{doc.get("_id")}/reference'
+                              if doc.get('reference_data') else ''),
+            'logo_url': (f'/api/campaigns/{doc.get("_id")}/logo'
+                         if doc.get('logo_data') else ''),
+            'created_at': _json_safe(doc.get('created_at')),
+            'updated_at': _json_safe(doc.get('updated_at')),
+            'phases': {},
+        }
+        raw_phases = doc.get('phases') or {}
+        for name in self.CAMPAIGN_PHASES:
+            ph = raw_phases.get(name) or {}
+            entry = {'label': self.CAMPAIGN_PHASE_LABELS[name],
+                     'status': ph.get('status') or 'pending',
+                     'error': ph.get('error') or '',
+                     'updated_at': _json_safe(ph.get('updated_at'))}
+            if full:
+                entry['output'] = ph.get('output')
+            view['phases'][name] = entry
+        if view['approved_snapshot']:
+            snap = dict(view['approved_snapshot'])
+            snap['image_url'] = snap.get('image_url') or \
+                self._campaign_image_url(str(doc.get('_id')), snap)
+            view['approved_snapshot'] = snap
+        return view
+
+    async def _campaign_set_phase(self, cid, phase, status, output=None,
+                                  error=''):
+        # Read-modify-write the whole phases dict (one pipeline runs per
+        # campaign at a time, guarded by _campaign_running) instead of
+        # deep dotted paths.
+        doc = await self._campaign_doc(cid)
+        if not doc:
+            return
+        now = datetime.now(timezone.utc)
+        phases = {}
+        for name in self.CAMPAIGN_PHASES:
+            entry = dict((doc.get('phases') or {}).get(name) or {})
+            entry.setdefault('output', None)
+            entry.setdefault('error', '')
+            entry.setdefault('updated_at', None)
+            phases[name] = entry
+        entry = phases[phase]
+        entry['status'] = status
+        entry['error'] = error or ''
+        entry['updated_at'] = now
+        if output is not None:
+            entry['output'] = output
+        await self._campaigns_coll().update_one(
+            {'_id': str(cid)},
+            {'$set': {'phases': phases, 'updated_at': now}})
+
+    async def _campaign_set_status(self, cid, status):
+        await self._campaigns_coll().update_one(
+            {'_id': str(cid)},
+            {'$set': {'status': status,
+                      'updated_at': datetime.now(timezone.utc)}})
+
+    # -- LLM (existing default model engine) --
+
+    def _campaign_engine(self):
+        services = self._services()
+        registry = getattr(services, 'registry', None) if services else None
+        if registry is None:
+            return None
+        from sirchatalot.model_registry import summary_engine
+        return summary_engine(registry)
+
+    async def _campaign_chat_text(self, system: str, user: str,
+                                  max_tokens: int = 1200) -> str:
+        engine = self._campaign_engine()
+        if engine is None:
+            raise RuntimeError(
+                'AI model is not available right now (model service not '
+                'ready). Check the model connection in Settings, then retry.')
+        messages = [{'role': 'system', 'content': system},
+                    {'role': 'user', 'content': user}]
+        content = ''
+        base_url = str(getattr(engine.spec, 'base_url', '') or '').casefold()
+        if '127.0.0.1' in base_url or 'localhost' in base_url:
+            # Local llama.cpp reasoning models can burn the whole token
+            # budget (and the HTTP timeout) thinking before emitting any
+            # content. Campaign phases need concise structured output, so
+            # disable thinking for these calls only — chat is unaffected.
+            try:
+                response = await engine.client.chat.completions.create(
+                    model=engine.spec.model, temperature=0.4,
+                    messages=messages, max_tokens=max_tokens,
+                    extra_body={'chat_template_kwargs':
+                                {'enable_thinking': False}})
+            except Exception as exc:
+                raise RuntimeError(
+                    f'The AI model call failed: {exc}') from exc
+            message = response.choices[0].message if response.choices else None
+            content = (getattr(message, 'content', None) or
+                       getattr(message, 'reasoning_content', None) or '')
+        else:
+            result = await engine.complete(messages, max_tokens=max_tokens)
+            try:
+                content = result.message.get('content') or \
+                    result.message.get('reasoning_content') or ''
+            except Exception:
+                content = str(result or '')
+        if isinstance(content, list):
+            content = ''.join(
+                str(p.get('text') or '') if isinstance(p, dict) else str(p)
+                for p in content)
+        text = str(content).strip()
+        if not text:
+            raise RuntimeError(
+                'The AI model returned an empty response. Retry this phase.')
+        return text
+
+    @staticmethod
+    def _campaign_parse_json(raw: str) -> dict:
+        text = str(raw or '').strip()
+        if text.startswith('```'):
+            text = re.sub(r'^```(?:json)?\s*', '', text)
+            text = re.sub(r'\s*```$', '', text)
+        try:
+            data = json.loads(text)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+        start, end = text.find('{'), text.rfind('}')
+        if start >= 0 and end > start:
+            try:
+                data = json.loads(text[start:end + 1])
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+        raise RuntimeError(
+            'The AI model returned an unusable response (expected JSON). '
+            'Retry this phase.')
+
+    async def _campaign_llm_json(self, system: str, user: str,
+                                 max_tokens: int = 1200) -> dict:
+        raw = await self._campaign_chat_text(
+            system + '\nBe concise and keep reasoning minimal. Respond '
+                     'with ONLY a valid JSON object. No markdown, '
+                     'no code fences, no commentary outside the JSON.',
+            user, max_tokens=max_tokens)
+        return self._campaign_parse_json(raw)
+
+    @staticmethod
+    def _campaign_str(value) -> str:
+        if isinstance(value, list):
+            value = ' '.join(str(v) for v in value)
+        return str(value or '').strip()
+
+    @staticmethod
+    def _campaign_str_list(value) -> list:
+        if isinstance(value, list):
+            items = [str(v).strip() for v in value]
+        elif isinstance(value, str):
+            items = [ln.strip(' -*•\t') for ln in value.splitlines()]
+        else:
+            items = []
+        return [i for i in items if i]
+
+    # -- research sources (existing RAG + web search) --
+
+    async def _campaign_rag_facts(self, queries: list) -> list:
+        services = self._services()
+        rag = getattr(services, 'files_rag', None) if services else None
+        if rag is None:
+            return []
+        facts, seen = [], set()
+        for query in queries[:3]:
+            if not query:
+                continue
+            try:
+                hits = await rag.semantic_search(
+                    query, user_id=ADMIN_CHAT_USER_ID)
+            except Exception:
+                logger.debug('Campaign RAG search failed', exc_info=True)
+                continue
+            for hit in hits or []:
+                text = self._campaign_str(getattr(hit, 'document', '') or
+                                          (hit.get('document') if isinstance(hit, dict) else ''))
+                key = text[:80]
+                if text and key not in seen:
+                    seen.add(key)
+                    facts.append({
+                        'text': text[:1200],
+                        'filename': str(getattr(hit, 'filename', '') or
+                                        (hit.get('filename') if isinstance(hit, dict) else ''))})
+                if len(facts) >= 8:
+                    return facts
+        return facts
+
+    async def _campaign_web_facts(self, query: str) -> list:
+        services = self._services()
+        web_search = getattr(services, 'web_search', None) if services else None
+        if web_search is None:
+            return []
+        try:
+            results = await web_search.search(query)
+        except Exception:
+            logger.debug('Campaign web search failed', exc_info=True)
+            return []
+        facts = []
+        for item in (results or [])[:4]:
+            if isinstance(item, dict):
+                title, snippet, url = (item.get('title') or '', item.get('snippet') or '',
+                                       item.get('url') or item.get('link') or '')
+            else:
+                title = getattr(item, 'title', '') or ''
+                snippet = getattr(item, 'snippet', '') or ''
+                url = getattr(item, 'url', '') or ''
+            text = ' '.join(str(x).strip() for x in (title, snippet) if str(x or '').strip())
+            if text:
+                facts.append({'text': text[:600], 'url': str(url or '')})
+        return facts
+
+    # -- image generation (existing InvokeAI pipeline) --
+
+    async def _campaign_generate_image(self, prompt, negative, width,
+                                       height, persist_key):
+        '''Enqueue on InvokeAI exactly like the Images section, then poll
+        until the job completes and persist the result. Returns the first
+        gallery view. Raises RuntimeError with a user-readable message.'''
+        base, disc, _configured = await self._invokeai_resolve()
+        if not disc:
+            raise RuntimeError(
+                f'InvokeAI server not reachable at {base}. Check Settings → '
+                'Image generation (InvokeAI), then retry this phase.')
+        if not disc.get('generate'):
+            raise RuntimeError(
+                'InvokeAI generation endpoint not found on the server.')
+        graph = None
+        models = await self._invokeai_models_list(base, disc)
+        configured_key = (
+            await self.db.get_meta('invokeai_image_model') or '').strip()
+        conf_model = next(
+            (m for m in models
+             if configured_key and str(m.get('key')) == configured_key), None)
+        conf_base = str(
+            (conf_model or {}).get('base') or '').casefold().replace('_', '-')
+        want_zimage = conf_base.startswith('z-image') or (
+            not configured_key and any(
+                str(m.get('base') or '').casefold().replace('_', '-').startswith('z-image')
+                for m in models if isinstance(m, dict)))
+        want_flux3 = conf_base.startswith('flux3') or (
+            not configured_key and not want_zimage and any(
+                str(m.get('base') or '').casefold().replace('_', '-').startswith('flux3')
+                for m in models if isinstance(m, dict)))
+        if want_flux3:
+            graph = self._build_flux3_graph(
+                models, prompt, negative,
+                disc.get('model_id_fields') or [], configured_key,
+                width, height)
+        if want_zimage and graph is None:
+            graph = self._build_zimage_graph(
+                models, prompt, negative,
+                disc.get('model_id_fields') or [], configured_key,
+                width, height)
+        if graph is None:
+            graph, gerr = await self._invokeai_workflow_graph(
+                base, disc, self._workflow_prefer_for_base(conf_base))
+            if graph is None:
+                if gerr == 'auth':
+                    raise RuntimeError(
+                        'InvokeAI requires authentication — set a valid API '
+                        'token in Settings → Image generation (InvokeAI).')
+                raise RuntimeError(
+                    'No text-to-image workflow template found on the '
+                    'InvokeAI server.')
+            graph = self._adapt_invoke_graph(
+                graph, prompt, negative, width, height)
+            graph = await self._apply_configured_model(base, disc, graph)
+        queue_id = 'default'
+        path = self._fill_path(disc['generate'], queue_id=queue_id)
+        try:
+            status, data = await self._invokeai_call(
+                base, disc, 'POST', path,
+                json_body={'batch': {'graph': graph, 'runs': 1}}, timeout=60)
+        except Exception as exc:
+            raise RuntimeError(
+                f'Could not reach InvokeAI at {base}: '
+                f'{type(exc).__name__}. Check the server, then retry.') from exc
+        if status >= 400:
+            detail = self._upstream_error(data, status)
+            if status in (401, 403):
+                detail = ('InvokeAI authentication failed — set a valid API '
+                          'token in Settings → Image generation (InvokeAI). '
+                          + detail)
+            raise RuntimeError(f'InvokeAI rejected the image request ({status}): {detail}')
+        item_ids = data.get('item_ids') if isinstance(data, dict) else None
+        if not item_ids:
+            raise RuntimeError('InvokeAI did not return a job id for this image.')
+        if not disc.get('queue_item'):
+            raise RuntimeError('InvokeAI queue status endpoint not found.')
+        item_path = self._fill_path(
+            disc['queue_item'], queue_id=queue_id, item_id=item_ids[0])
+        for _attempt in range(72):
+            await asyncio.sleep(5)
+            try:
+                pstatus, pdata = await self._invokeai_call(
+                    base, disc, 'GET', item_path, timeout=30)
+            except Exception:
+                continue
+            if pstatus >= 400:
+                continue
+            state = self._extract_job_state(pdata)
+            if state['status'] == 'failed':
+                raise RuntimeError(
+                    state['error'] or 'Image generation failed on InvokeAI.')
+            if state['status'] == 'completed' and state['images']:
+                views = await self._persist_generated(
+                    base, persist_key, prompt, negative,
+                    state['images'], width, height)
+                if views:
+                    return views[0]
+                raise RuntimeError('Generated image could not be saved.')
+        raise RuntimeError(
+            'Image generation timed out (InvokeAI did not finish in time). '
+            'Retry this phase.')
+
+    # -- pipeline phases --
+
+    async def _campaign_persona_context(self):
+        '''Configured (never hardcoded) identity/company/language from the
+        persona settings stored in MongoDB. Empty lists/strings when the
+        operator has not configured anything.'''
+        try:
+            persona = await self._persona_store().get_persona()
+        except Exception:
+            return [], '', ''
+        company = persona.get('company') or {}
+        lines = []
+        for key, label in (('name', 'Company name'), ('role', 'About'),
+                           ('notes', 'Notes')):
+            value = str(company.get(key) or '').strip()
+            if value:
+                lines.append(f'{label}: {value}')
+        for fact in (company.get('facts') or []):
+            fact = str(fact).strip()
+            if fact:
+                lines.append(f'Configured fact: {fact}')
+        language = str(persona.get('language') or '').strip()
+        bot_name = str(persona.get('name') or '').strip()
+        return lines, language, bot_name
+
+    async def _campaign_phase(self, cid, phase, doc) -> dict:
+        prompt = doc.get('prompt') or ''
+        instructions = doc.get('instructions') or ''
+        phases = doc.get('phases') or {}
+        extra = ''
+        if instructions:
+            extra += f'\nAdditional instructions from the user:\n{instructions}\n'
+        if doc.get('reference_data'):
+            extra += ('\nThe user also attached a reference image '
+                      f'({doc.get("reference_name") or "reference"}); match its '
+                      'style/subject where relevant.\n')
+        if doc.get('logo_data'):
+            extra += ('\nA company logo was provided; keep clean negative '
+                      'space for the logo (top corner) in the visual.\n')
+        company_lines, persona_language, _bot_name = \
+            await self._campaign_persona_context()
+        company_block = ''
+        if company_lines:
+            company_block = ('\nConfigured company details (operator '
+                             'settings — treat as verified):\n' +
+                             '\n'.join(f'- {ln}' for ln in company_lines) + '\n')
+
+        if phase == 'understand':
+            data = await self._campaign_llm_json(
+                'You are a senior advertising strategist. Analyse a '
+                'promotional campaign request and return a brief.',
+                f'User request: {prompt}{extra}{company_block}\nIdentify the campaign '
+                'objective, target audience, product/service, promotional '
+                'angle and one key message. Return JSON keys: objective, '
+                'audience, product, angle, key_message (short strings).',
+                max_tokens=1200)
+            return {k: self._campaign_str(data.get(k)) for k in
+                    ('objective', 'audience', 'product', 'angle', 'key_message')}
+
+        if phase == 'research':
+            brief = (phases.get('understand') or {}).get('output') or {}
+            queries = []
+            for q in (prompt, brief.get('product'), brief.get('objective'),
+                      brief.get('audience')):
+                q = self._campaign_str(q)
+                if q and q not in queries:
+                    queries.append(q)
+            rag_facts = await self._campaign_rag_facts(queries)
+            web_facts = []
+            if not rag_facts and not company_lines:
+                # Fresh/external info only when no verified company
+                # knowledge (RAG or configured settings) is available.
+                web_facts = await self._campaign_web_facts(prompt)
+            rag_block = '\n'.join(
+                f"- {f['text'][:400]}" for f in rag_facts[:5]) or '(none found)'
+            web_block = '\n'.join(
+                f"- {f['text'][:250]}" for f in web_facts[:3]) or '(not used)'
+            verified_block = ''
+            if company_lines:
+                verified_block += ('Configured company details:\n' +
+                                   '\n'.join(f'- {ln}' for ln in company_lines) + '\n')
+            verified_block += f'Company knowledge base (RAG):\n{rag_block}'
+            data = await self._campaign_llm_json(
+                'You separate verified company facts from external web '
+                'information. Never invent features, pricing, offers or '
+                'statistics.',
+                f'Campaign request: {prompt}\nBrief: {json.dumps(brief)}\n\n'
+                f'VERIFIED company facts:\n{verified_block}\n\n'
+                f'EXTERNAL web information:\n{web_block}\n\n'
+                'Return JSON keys verified_facts (list of strings, only '
+                'from the verified blocks above), external_facts (list of strings, only from web, '
+                'mark clearly as external), notes (one short string). If a '
+                'source block is empty, its list must be empty.',
+                max_tokens=2000)
+            return {
+                'verified_facts': self._campaign_str_list(data.get('verified_facts')) or
+                    list(company_lines) + [f['text'][:300] for f in rag_facts],
+                'external_facts': self._campaign_str_list(data.get('external_facts')) or
+                    [f['text'][:300] for f in web_facts],
+                'notes': self._campaign_str(data.get('notes')),
+                'rag_hits': len(rag_facts), 'web_used': bool(web_facts),
+            }
+
+
+        if phase == 'text':
+            brief = (phases.get('understand') or {}).get('output') or {}
+            research = (phases.get('research') or {}).get('output') or {}
+            verified = research.get('verified_facts') or []
+            external = research.get('external_facts') or []
+            facts_block = ('Verified company facts you MAY use:\n' +
+                           '\n'.join(f'- {f}' for f in verified) or
+                           'Verified company facts you MAY use:\n(none — '
+                           'do not invent any company features, pricing or offers)')
+            if external:
+                facts_block += ('\nExternal (unverified, general context only):\n' +
+                                '\n'.join(f'- {f}' for f in external))
+            lang_phrase = persona_language or \
+                'the same language as the user\'s request'
+            data = await self._campaign_llm_json(
+                'You are a professional advertising copywriter. Write '
+                f'polished promotional copy in {lang_phrase}. Company facts '
+                'must come only from the verified facts given; never invent '
+                'features, pricing, offers or statistics.',
+                f'User request: {prompt}{extra}\nBrief: {json.dumps(brief)}\n\n'
+                f'{facts_block}\n\nReturn JSON keys: headline (short, punchy), '
+                'copy (2–4 short paragraphs of promotional text), benefits '
+                '(list of 3–5 short benefit lines), cta (one clear call to '
+                'action), hashtags (string of 3–6 hashtags).',
+                max_tokens=2000)
+            return {
+                'headline': self._campaign_str(data.get('headline')),
+                'copy': self._campaign_str(data.get('copy')),
+                'benefits': self._campaign_str_list(data.get('benefits')),
+                'cta': self._campaign_str(data.get('cta')),
+                'hashtags': self._campaign_str(data.get('hashtags')),
+            }
+
+        if phase == 'visual':
+            brief = (phases.get('understand') or {}).get('output') or {}
+            text_out = (phases.get('text') or {}).get('output') or {}
+            data = await self._campaign_llm_json(
+                'You are a visual creative director and image-prompt '
+                'engineer for a text-to-image model. Create an independent '
+                'visual concept — do NOT copy the promotional text into the '
+                'image prompt; translate the message into a scene. Keep the '
+                'image free of readable text, letters and logos rendered by '
+                'the model; leave clean negative space where typography or '
+                'a logo can be added later.',
+                f'Campaign request: {prompt}{extra}{company_block}\nBrief: {json.dumps(brief)}\n'
+                f'Promotional headline: {text_out.get("headline") or ""}\n'
+                f'Main copy (for message context only, do not transcribe): '
+                f'{(text_out.get("copy") or "")[:600]}\n\n'
+                'Return JSON keys: image_prompt (one detailed prompt: main '
+                'visual subject, storytelling/composition, background and '
+                'environment, lighting and colour palette, camera '
+                'perspective and framing, negative space for typography, '
+                'brand feel and logo placement area, visual style), '
+                'negative_prompt (comma-separated things to avoid), '
+                'aspect_ratio (one of "1024x1024", "768x1024", "720x1280", '
+                '"1024x768", "1280x720"), style_notes (short string).',
+                max_tokens=2000)
+            return {
+                'image_prompt': self._campaign_str(data.get('image_prompt')),
+                'negative_prompt': self._campaign_str(data.get('negative_prompt')) or
+                    'blurry, deformed, watermark, text, letters, logo',
+                'aspect_ratio': self._campaign_str(data.get('aspect_ratio')) or '1024x1024',
+                'style_notes': self._campaign_str(data.get('style_notes')),
+            }
+
+        if phase == 'image':
+            visual = (phases.get('visual') or {}).get('output') or {}
+            img_prompt = self._campaign_str(visual.get('image_prompt'))
+            if not img_prompt:
+                raise RuntimeError(
+                    'No image prompt available — re-run Visual Prompt '
+                    'Engineering first.')
+            width, height = self._image_size(
+                {'size': visual.get('aspect_ratio') or '1024x1024'})
+            persist_key = f'campaign:{cid}:{secrets.token_hex(4)}'
+            view = await self._campaign_generate_image(
+                img_prompt, visual.get('negative_prompt') or '',
+                width, height, persist_key)
+            return {'image_id': view.get('id'), 'image_name': view.get('image_name'),
+                    'width': width, 'height': height,
+                    'image_prompt': img_prompt, 'job_id': persist_key}
+
+        if phase == 'compile':
+            text_out = (phases.get('text') or {}).get('output') or {}
+            visual = (phases.get('visual') or {}).get('output') or {}
+            image_out = (phases.get('image') or {}).get('output') or {}
+            final = {
+                'headline': text_out.get('headline') or '',
+                'copy': text_out.get('copy') or '',
+                'benefits': text_out.get('benefits') or [],
+                'cta': text_out.get('cta') or '',
+                'hashtags': text_out.get('hashtags') or '',
+                'image_prompt': visual.get('image_prompt') or image_out.get('image_prompt') or '',
+                'negative_prompt': visual.get('negative_prompt') or '',
+                'image_id': image_out.get('image_id') or '',
+                'image_source': image_out.get('image_source') or 'generated',
+                'image_name': image_out.get('image_name') or '',
+                'width': image_out.get('width'), 'height': image_out.get('height'),
+            }
+            await self._campaigns_coll().update_one(
+                {'_id': str(cid)}, {'$set': {'final': final}})
+            return {'headline': final['headline'],
+                    'image_id': final['image_id'],
+                    'image_source': final['image_source'],
+                    'compiled_fields': ['headline', 'copy', 'benefits',
+                                        'cta', 'hashtags', 'image']}
+
+        raise RuntimeError(f'Unknown campaign phase: {phase}')
+
+    async def _run_campaign_pipeline(self, cid, start_idx: int = 0):
+        cid = str(cid)
+        if cid in self._campaign_running:
+            return
+        self._campaign_running.add(cid)
+        try:
+            doc = await self._campaign_doc(cid)
+            if not doc:
+                return
+            await self._campaign_set_status(cid, 'generating')
+            for idx in range(start_idx, len(self.CAMPAIGN_PHASES)):
+                phase = self.CAMPAIGN_PHASES[idx]
+                doc = await self._campaign_doc(cid) or doc
+                await self._campaign_set_phase(cid, phase, 'processing')
+                label = self.CAMPAIGN_PHASE_LABELS[phase]
+                try:
+                    output = await self._campaign_phase(cid, phase, doc)
+                except Exception as exc:
+                    message = str(exc)[:500] or f'{label} failed'
+                    logger.warning('Campaign %s phase %s failed: %s',
+                                   cid, phase, message)
+                    await self._campaign_set_phase(
+                        cid, phase, 'failed', error=message)
+                    await self._campaign_set_status(cid, 'failed')
+                    return
+                await self._campaign_set_phase(
+                    cid, phase, 'completed', output=output)
+            await self._campaign_set_status(cid, 'ready')
+        except Exception:
+            logger.warning('Campaign pipeline crashed for %s', cid,
+                           exc_info=True)
+        finally:
+            self._campaign_running.discard(cid)
+
+    def _campaign_launch(self, cid, start_idx: int = 0):
+        task = asyncio.get_running_loop().create_task(
+            self._run_campaign_pipeline(cid, start_idx))
+        self._campaign_tasks.add(task)
+        task.add_done_callback(self._campaign_tasks.discard)
+        return task
+
+    async def _campaign_reset_phases(self, cid, start_idx: int):
+        doc = await self._campaign_doc(cid)
+        phases = dict(doc.get('phases') or {}) if doc else {}
+        now = datetime.now(timezone.utc)
+        for name in self.CAMPAIGN_PHASES[start_idx:]:
+            phases[name] = {'status': 'pending', 'output': None, 'error': '',
+                            'updated_at': now}
+        await self._campaigns_coll().update_one(
+            {'_id': str(cid)},
+            {'$set': {'phases': phases,
+                      'updated_at': now}})
+
+    # -- campaign endpoints --
+
+    @staticmethod
+    def _campaign_decode_upload(value, field_label):
+        '''Validate a {filename, data} upload (dataURL or base64). Returns
+        the storage dict, or raises RuntimeError with a readable message.'''
+        if not value:
+            return None
+        if isinstance(value, str):
+            value = {'filename': '', 'data': value}
+        if not isinstance(value, dict) or not value.get('data'):
+            raise RuntimeError(f'{field_label} upload is invalid')
+        try:
+            raw = DashboardServer._decode_data(str(value['data']))
+        except RuntimeError:
+            raise RuntimeError(f'{field_label} upload could not be read') from None
+        if len(raw) > 4 * 1024 * 1024:
+            raise RuntimeError(f'{field_label} is too large (max 4 MB)')
+        filename = str(value.get('filename') or '')
+        content_type = str(value.get('content_type') or
+                           mimetypes.guess_type(filename)[0] or '')
+        if not content_type.startswith('image/'):
+            content_type = content_type or 'image/png'
+        return {'filename': filename, 'content_type': content_type,
+                'data': base64.b64encode(raw).decode()}
+
+    async def campaigns_create(self, request):
+        body = await self._json(request)
+        prompt = str(body.get('prompt') or '').strip()
+        if not prompt:
+            return self._fail('Describe what you want to promote first')
+        try:
+            reference = self._campaign_decode_upload(
+                body.get('reference'), 'Reference image')
+            logo = self._campaign_decode_upload(
+                body.get('logo'), 'Logo')
+        except RuntimeError as exc:
+            return self._fail(str(exc))
+        # Reuse the configured logo if none was uploaded with this campaign.
+        if logo is None:
+            meta_logo = (await self.db.get_meta('campaign_logo_data') or '').strip()
+            if meta_logo:
+                try:
+                    logo = self._campaign_decode_upload(
+                        {'filename': 'logo.png', 'data': meta_logo}, 'Logo')
+                except RuntimeError:
+                    logo = None
+        now = datetime.now(timezone.utc)
+        cid = secrets.token_hex(8)
+        coll = self._campaigns_coll()
+        while await coll.find_one({'_id': cid}):
+            cid = secrets.token_hex(8)
+        doc = {'_id': cid, 'prompt': prompt[:4000],
+               'instructions': str(body.get('instructions') or '').strip()[:2000],
+               'status': 'generating', 'phases': self._campaign_new_phases(),
+               'final': {}, 'approved_snapshot': None,
+               'reference_data': reference['data'] if reference else None,
+               'reference_name': reference['filename'] if reference else '',
+               'reference_type': reference['content_type'] if reference else '',
+               'logo_data': logo['data'] if logo else None,
+               'logo_name': logo['filename'] if logo else '',
+               'logo_type': logo['content_type'] if logo else '',
+               'created_at': now, 'updated_at': now}
+        await coll.insert_one(doc)
+        self._campaign_launch(cid, 0)
+        return self._ok(campaign=self._campaign_view(doc))
+
+    async def campaigns_list(self, request):
+        docs = [doc async for doc in self._campaigns_coll().find({})
+                .sort('updated_at', -1).limit(100)]
+        return self._ok(campaigns=[self._campaign_view(d, full=False)
+                                   for d in docs])
+
+    async def campaigns_get(self, request):
+        doc = await self._campaign_doc(request.match_info['cid'])
+        if not doc:
+            return self._fail('Campaign not found', 404)
+        return self._ok(campaign=self._campaign_view(doc))
+
+    async def campaigns_update(self, request):
+        '''Edit the final preview fields. Never regenerates text or image.'''
+        body = await self._json(request)
+        doc = await self._campaign_doc(request.match_info['cid'])
+        if not doc:
+            return self._fail('Campaign not found', 404)
+        final = dict(doc.get('final') or {})
+        for key in ('headline', 'copy', 'cta', 'hashtags', 'image_prompt',
+                    'negative_prompt'):
+            if key in body:
+                final[key] = self._campaign_str(body.get(key))
+        if 'benefits' in body:
+            final['benefits'] = self._campaign_str_list(body.get('benefits'))
+        # Keep phase outputs in sync with the edits so a later compile
+        # (e.g. image-only regeneration) rebuilds `final` from the edited
+        # draft instead of clobbering it with the original generation.
+        phases = {}
+        for name in self.CAMPAIGN_PHASES:
+            entry = dict((doc.get('phases') or {}).get(name) or {})
+            entry.setdefault('output', None)
+            entry.setdefault('error', '')
+            entry.setdefault('updated_at', None)
+            phases[name] = entry
+        text_out = phases['text'].get('output')
+        if isinstance(text_out, dict):
+            for key in ('headline', 'copy', 'benefits', 'cta', 'hashtags'):
+                if key in body:
+                    text_out[key] = final.get(key)
+        visual_out = phases['visual'].get('output')
+        if isinstance(visual_out, dict):
+            for key in ('image_prompt', 'negative_prompt'):
+                if key in body:
+                    visual_out[key] = final.get(key)
+        update = {'final': final, 'phases': phases,
+                  'updated_at': datetime.now(timezone.utc)}
+        if doc.get('status') == 'approved':
+            # Edits after approval become a draft; the approved snapshot
+            # stays untouched until the user approves again.
+            update['status'] = 'ready'
+        await self._campaigns_coll().update_one(
+            {'_id': doc.get('_id')}, {'$set': update})
+        doc.update(update)
+        return self._ok(campaign=self._campaign_view(doc))
+
+    async def campaigns_approve(self, request):
+        doc = await self._campaign_doc(request.match_info['cid'])
+        if not doc:
+            return self._fail('Campaign not found', 404)
+        final = dict(doc.get('final') or {})
+        if not (final.get('headline') or final.get('copy')) \
+                or not (final.get('image_id') or final.get('image_source') == 'upload'):
+            return self._fail(
+                'This campaign is not ready to approve yet — generate the '
+                'text and image first.')
+        snapshot = dict(final)
+        snapshot['image_url'] = self._campaign_image_url(str(doc['_id']), final)
+        snapshot['approved_at'] = datetime.now(timezone.utc).isoformat()
+        await self._campaigns_coll().update_one(
+            {'_id': str(doc['_id'])},
+            {'$set': {'approved_snapshot': snapshot, 'status': 'approved',
+                      'updated_at': datetime.now(timezone.utc)}})
+        doc['approved_snapshot'] = snapshot
+        doc['status'] = 'approved'
+        return self._ok(campaign=self._campaign_view(doc))
+
+    async def _campaign_restart_from(self, request, start_idx: int):
+        cid = request.match_info['cid']
+        doc = await self._campaign_doc(cid)
+        if not doc:
+            return self._fail('Campaign not found', 404)
+        if cid in self._campaign_running:
+            return self._fail('This campaign is already generating', 409)
+        await self._campaign_reset_phases(cid, start_idx)
+        await self._campaign_set_status(cid, 'generating')
+        self._campaign_launch(cid, start_idx)
+        fresh = await self._campaign_doc(cid)
+        return self._ok(campaign=self._campaign_view(fresh or doc))
+
+    async def campaigns_retry(self, request):
+        body = await self._json(request)
+        phase = str(body.get('phase') or '').strip()
+        if phase not in self.CAMPAIGN_PHASES:
+            return self._fail('Unknown phase to retry')
+        return await self._campaign_restart_from(
+            request, self.CAMPAIGN_PHASES.index(phase))
+
+    async def campaigns_regenerate(self, request):
+        return await self._campaign_restart_from(request, 0)
+
+    async def campaigns_image_regenerate(self, request):
+        '''Re-run only the image (+ compile) using the (possibly edited)
+        image prompt; promotional text is untouched.'''
+        body = await self._json(request)
+        cid = request.match_info['cid']
+        doc = await self._campaign_doc(cid)
+        if not doc:
+            return self._fail('Campaign not found', 404)
+        phases = doc.get('phases') or {}
+        visual = dict((phases.get('visual') or {}).get('output') or {})
+        if str(body.get('image_prompt') or '').strip():
+            visual['image_prompt'] = str(body['image_prompt']).strip()
+        if 'negative_prompt' in body:
+            visual['negative_prompt'] = self._campaign_str(body.get('negative_prompt'))
+        if str(body.get('aspect_ratio') or '').strip():
+            visual['aspect_ratio'] = str(body['aspect_ratio']).strip()
+        if not visual.get('image_prompt'):
+            return self._fail(
+                'No image prompt yet — run Visual Prompt Engineering first.')
+        await self._campaign_set_phase(
+            cid, 'visual', 'completed', output=visual)
+        return await self._campaign_restart_from(
+            request, self.CAMPAIGN_PHASES.index('image'))
+
+    async def campaigns_image_upload(self, request):
+        body = await self._json(request)
+        cid = request.match_info['cid']
+        doc = await self._campaign_doc(cid)
+        if not doc:
+            return self._fail('Campaign not found', 404)
+        try:
+            upload = self._campaign_decode_upload(
+                {'filename': body.get('filename') or '',
+                 'content_type': body.get('content_type') or '',
+                 'data': body.get('data') or ''}, 'Image')
+        except RuntimeError as exc:
+            return self._fail(str(exc))
+        if not upload:
+            return self._fail('No image data received')
+        final = dict(doc.get('final') or {})
+        final.update({'image_source': 'upload',
+                      'image_data': upload['data'],
+                      'image_name': upload['filename'] or 'campaign-image',
+                      'image_type': upload['content_type'],
+                      'image_id': ''})
+        now = datetime.now(timezone.utc)
+        phases = {}
+        for name in self.CAMPAIGN_PHASES:
+            entry = dict((doc.get('phases') or {}).get(name) or {})
+            entry.setdefault('output', None)
+            entry.setdefault('error', '')
+            entry.setdefault('updated_at', None)
+            phases[name] = entry
+        phases['image'].update({
+            'status': 'completed', 'error': '', 'updated_at': now,
+            'output': {'image_source': 'upload',
+                       'image_name': final['image_name']}})
+        phases['compile'].update({
+            'status': 'completed', 'error': '', 'updated_at': now,
+            'output': {'headline': final.get('headline') or '',
+                       'image_source': 'upload'}})
+        await self._campaigns_coll().update_one(
+            {'_id': cid},
+            {'$set': {'final': final, 'phases': phases,
+                      'status': 'ready', 'updated_at': now}})
+        fresh = await self._campaign_doc(cid)
+        return self._ok(campaign=self._campaign_view(fresh or doc))
+
+    async def campaigns_duplicate(self, request):
+        doc = await self._campaign_doc(request.match_info['cid'])
+        if not doc:
+            return self._fail('Campaign not found', 404)
+        import copy as _copy
+        new_doc = _copy.deepcopy(doc)
+        cid = secrets.token_hex(8)
+        coll = self._campaigns_coll()
+        while await coll.find_one({'_id': cid}):
+            cid = secrets.token_hex(8)
+        now = datetime.now(timezone.utc)
+        new_doc['_id'] = cid
+        new_doc['approved_snapshot'] = None
+        new_doc['status'] = 'ready' if new_doc.get('final') else 'draft'
+        new_doc['created_at'] = now
+        new_doc['updated_at'] = now
+        await coll.insert_one(new_doc)
+        return self._ok(campaign=self._campaign_view(new_doc))
+
+    async def campaigns_delete(self, request):
+        cid = request.match_info['cid']
+        result = await self._campaigns_coll().delete_one({'_id': str(cid)})
+        if not result.deleted_count:
+            return self._fail('Campaign not found', 404)
+        return self._ok(deleted=True)
+
+    async def _campaign_serve_bytes(self, request, field, type_field):
+        doc = await self._campaign_doc(request.match_info['cid'])
+        if not doc or not doc.get(field):
+            return self._fail('File not found', 404)
+        try:
+            raw = base64.b64decode(doc[field])
+        except Exception:
+            return self._fail('File not found', 404)
+        ctype = doc.get(type_field) or 'image/png'
+        return web.Response(body=raw, content_type=ctype)
+
+    async def campaigns_reference(self, request):
+        return await self._campaign_serve_bytes(
+            request, 'reference_data', 'reference_type')
+
+    async def campaigns_logo(self, request):
+        return await self._campaign_serve_bytes(
+            request, 'logo_data', 'logo_type')
+
+    def _stage_broadcast_data(self, data, filename, ctype) -> dict:
+        '''Stage bytes for the broadcast composer (same in-memory token
+        flow as images_stage: the sender picks the token up by name).'''
+        kind = 'photo' if str(ctype or '').startswith('image/') else 'document'
+        now = time.monotonic()
+        for key, item in list(self._broadcast_media.items()):
+            if now - item.get('ts', now) > 1800:
+                self._broadcast_media.pop(key, None)
+        total = sum(len(item.get('data') or b'')
+                    for item in self._broadcast_media.values())
+        while self._broadcast_media and (
+                len(self._broadcast_media) >= 40
+                or total + len(data) > 96 * 1024 * 1024):
+            key = next(iter(self._broadcast_media))
+            total -= len(self._broadcast_media[key].get('data') or b'')
+            self._broadcast_media.pop(key, None)
+        token = secrets.token_hex(12)
+        self._broadcast_media[token] = {
+            'data': data, 'filename': filename,
+            'content_type': ctype, 'kind': kind, 'ts': now}
+        return {'media_token': token, 'filename': filename,
+                'content_type': ctype, 'kind': kind, 'size': len(data)}
+
+    async def campaigns_image_stage(self, request):
+        '''Stage a campaign's final image (generated or uploaded) for the
+        broadcast composer — "Use in broadcast" on a campaign card.'''
+        doc = await self._campaign_doc(request.match_info['cid'])
+        final = (doc or {}).get('final') or {}
+        snap = dict(final)
+        if doc and doc.get('approved_snapshot'):
+            # Broadcasting uses the approved version when one exists.
+            snap = {**final, **doc['approved_snapshot']}
+        try:
+            if snap.get('image_source') == 'upload' and snap.get('image_data'):
+                data = base64.b64decode(snap['image_data'])
+                filename = str(snap.get('image_name') or 'campaign-image') \
+                    .rsplit('/', 1)[-1]
+                ctype = snap.get('image_type') or 'image/png'
+            elif snap.get('image_id'):
+                gen = await self._generated_record(snap['image_id'])
+                if not gen:
+                    return self._fail('Campaign image not found', 404)
+                base = gen.get('base_url') or ''
+                disc = await self._invokeai_discover(base) if base else None
+                if not disc:
+                    base, disc, _c = await self._invokeai_resolve()
+                data, ctype = await self._invokeai_fetch_bytes(
+                    base, disc, gen.get('image_name') or '')
+                filename = str(gen.get('image_name') or 'generated-image') \
+                    .rsplit('/', 1)[-1]
+            else:
+                return self._fail(
+                    'This campaign has no image to broadcast yet', 404)
+        except Exception as exc:
+            return self._fail(str(exc), 502)
+        return self._ok(**self._stage_broadcast_data(data, filename, ctype))
+
+    async def campaigns_image_bytes(self, request):
+        doc = await self._campaign_doc(request.match_info['cid'])
+        final = (doc or {}).get('final') or {}
+        if not doc or not final.get('image_data'):
+            return self._fail('Image not found', 404)
+        try:
+            raw = base64.b64decode(final['image_data'])
+        except Exception:
+            return self._fail('Image not found', 404)
+        return web.Response(
+            body=raw, content_type=final.get('image_type') or 'image/png')
+
+    # ---- welcome messages (private + per-group) ----
+
+    def _welcome_view(self, cfg: dict) -> dict:
+        media = cfg.get('media') if isinstance(cfg.get('media'), dict) else None
+        return {'enabled': bool(cfg.get('enabled')),
+                'text': cfg.get('text') or '',
+                'button_label': cfg.get('button_label')
+                or welcome_mod.DEFAULT_GROUP_BUTTON,
+                'has_media': bool(media and media.get('data')),
+                'media_filename': (media or {}).get('filename') or '',
+                'media_content_type': (media or {}).get('content_type') or ''}
+
+    def _welcome_media_from_body(self, body: dict) -> dict | None:
+        media = body.get('media')
+        if not media:
+            return None
+        if isinstance(media, str):
+            media = {'data': media}
+        if not isinstance(media, dict) or not media.get('data'):
+            raise RuntimeError('Media upload is invalid')
+        try:
+            raw = self._decode_data(str(media['data']))
+        except RuntimeError:
+            raise RuntimeError('Media upload could not be read') from None
+        if len(raw) > 10 * 1024 * 1024:
+            raise RuntimeError('Media is too large (max 10 MB)')
+        filename = os.path.basename(str(media.get('filename') or 'welcome-media'))
+        content_type = str(media.get('content_type') or
+                           mimetypes.guess_type(filename)[0] or '')
+        if not content_type:
+            content_type = 'image/gif' if filename.casefold().endswith('.gif') \
+                else 'application/octet-stream'
+        return {'filename': filename, 'content_type': content_type,
+                'data': base64.b64encode(raw).decode()}
+
+    async def _welcome_apply_media(self, body: dict, current: dict) -> dict:
+        if body.get('media'):
+            return self._welcome_media_from_body(body)
+        if body.get('clear_media'):
+            return None
+        return current.get('media')
+
+    async def welcome_private(self, request):
+        if request.method == 'GET':
+            return self._ok(**self._welcome_view(
+                await welcome_mod.get_private_welcome(self.db)))
+        body = await self._json(request)
+        current = await welcome_mod.get_private_welcome(self.db)
+        try:
+            media = await self._welcome_apply_media(body, current)
+        except RuntimeError as exc:
+            return self._fail(str(exc))
+        cfg = {'enabled': bool(body.get('enabled', current['enabled'])),
+               'text': str(body.get('text', current['text']) or '')[:4096],
+               'media': media}
+        await self.db.set_setting(welcome_mod.PRIVATE_WELCOME_KEY, cfg)
+        return self._ok(**self._welcome_view(cfg))
+
+    async def welcome_private_media(self, request):
+        cfg = await welcome_mod.get_private_welcome(self.db)
+        media = cfg.get('media') or {}
+        if not media.get('data'):
+            return self._fail('No media configured', 404)
+        try:
+            raw = base64.b64decode(media['data'])
+        except Exception:
+            return self._fail('No media configured', 404)
+        return web.Response(body=raw,
+                            content_type=media.get('content_type')
+                            or 'application/octet-stream')
+
+    async def welcome_group(self, request):
+        if request.method == 'GET':
+            chat_id = str(request.query.get('chat_id') or '').strip()
+            if not chat_id:
+                return self._fail('chat_id is required')
+            doc = await welcome_mod.get_group_welcome(self.db, chat_id) or {}
+            return self._ok(chat_id=chat_id, **self._welcome_view(doc))
+        body = await self._json(request)
+        chat_id = str(body.get('chat_id') or '').strip()
+        if not chat_id:
+            return self._fail('chat_id is required')
+        current = await welcome_mod.get_group_welcome(self.db, chat_id) or {}
+        try:
+            media = await self._welcome_apply_media(body, current)
+        except RuntimeError as exc:
+            return self._fail(str(exc))
+        label = str(body.get('button_label')
+                    or current.get('button_label')
+                    or welcome_mod.DEFAULT_GROUP_BUTTON).strip() \
+            or welcome_mod.DEFAULT_GROUP_BUTTON
+        doc = {'_id': chat_id,
+               'enabled': bool(body.get('enabled', current.get('enabled'))),
+               'text': str(body.get('text', current.get('text') or ''))[:4096],
+               'button_label': label[:64],
+               'media': media,
+               'updated_at': datetime.now(timezone.utc)}
+        await self.db.collection(welcome_mod.GROUP_WELCOMES).update_one(
+            {'_id': chat_id}, {'$set': doc}, upsert=True)
+        return self._ok(chat_id=chat_id, **self._welcome_view(doc))
+
+    async def welcome_group_media(self, request):
+        chat_id = str(request.query.get('chat_id') or '').strip()
+        doc = await welcome_mod.get_group_welcome(self.db, chat_id) \
+            if chat_id else None
+        media = ((doc or {}).get('media') or {})
+        if not media.get('data'):
+            return self._fail('No media configured', 404)
+        try:
+            raw = base64.b64decode(media['data'])
+        except Exception:
+            return self._fail('No media configured', 404)
+        return web.Response(body=raw,
+                            content_type=media.get('content_type')
+                            or 'application/octet-stream')
+
+    # ---- quick replies (instant answers for repeated questions) ----
+
+    @staticmethod
+    def _quick_view(doc: dict) -> dict:
+        return {'id': str(doc.get('_id')),
+                'triggers': doc.get('triggers') or [],
+                'variants': doc.get('variants') or [],
+                'category': doc.get('category') or '',
+                'enabled': bool(doc.get('enabled', True)),
+                'status': doc.get('status') or 'approved',
+                'priority': int(doc.get('priority') or 0),
+                'usage_count': int(doc.get('usage_count') or 0),
+                'last_used_at': _json_safe(doc.get('last_used_at')),
+                'created_from': doc.get('created_from') or 'manual',
+                'source_count': int(doc.get('source_count') or 0),
+                'created_at': _json_safe(doc.get('created_at')),
+                'updated_at': _json_safe(doc.get('updated_at'))}
+
+    async def _quick_doc(self, rid):
+        coll = self.db.collection(quick_mod.COLLECTION)
+        doc = await coll.find_one({'_id': str(rid)})
+        if doc is None:
+            # Older suggestion docs may carry a BSON ObjectId _id.
+            try:
+                from bson import ObjectId
+                doc = await coll.find_one({'_id': ObjectId(str(rid))})
+            except Exception:
+                doc = None
+        return doc
+
+    async def quick_replies_list(self, request):
+        docs = [doc async for doc in self.db.collection(
+            quick_mod.COLLECTION).find({})]
+        docs.sort(key=lambda d: str(d.get('updated_at')
+                                    or d.get('created_at') or ''),
+                  reverse=True)
+        return self._ok(replies=[self._quick_view(d) for d in docs])
+
+    async def quick_replies_create(self, request):
+        body = await self._json(request)
+        triggers = quick_mod.clean_lines(body.get('triggers'))
+        variants = quick_mod.clean_lines(body.get('variants'))
+        if not triggers or not variants:
+            return self._fail(
+                'Add at least one trigger question and one answer variant')
+        now = datetime.now(timezone.utc)
+        doc = {'triggers': triggers, 'variants': variants,
+               'category': str(body.get('category') or '').strip()[:60],
+               'enabled': bool(body.get('enabled', True)),
+               'status': str(body.get('status') or 'approved').strip()
+               .casefold(),
+               'priority': int(body.get('priority') or 0),
+               'usage_count': 0, 'last_used_at': None,
+               'created_from': 'manual', 'source_count': 0,
+               'created_at': now, 'updated_at': now}
+        if doc['status'] not in ('approved', 'draft'):
+            doc['status'] = 'approved'
+        rid = secrets.token_hex(8)
+        coll = self.db.collection(quick_mod.COLLECTION)
+        while await coll.find_one({'_id': rid}):
+            rid = secrets.token_hex(8)
+        doc['_id'] = rid
+        await coll.insert_one(doc)
+        return self._ok(reply=self._quick_view(doc))
+
+    async def quick_replies_suggest(self, request):
+        created = await quick_mod.suggest_from_history(self.db)
+        return self._ok(created=[self._quick_view(d) for d in created],
+                        count=len(created))
+
+    async def quick_replies_update(self, request):
+        doc = await self._quick_doc(request.match_info['rid'])
+        if not doc:
+            return self._fail('Quick reply not found', 404)
+        body = await self._json(request)
+        update = {'updated_at': datetime.now(timezone.utc)}
+        if 'triggers' in body:
+            triggers = quick_mod.clean_lines(body.get('triggers'))
+            if not triggers:
+                return self._fail('At least one trigger question is required')
+            update['triggers'] = triggers
+        if 'variants' in body:
+            variants = quick_mod.clean_lines(body.get('variants'))
+            if not variants:
+                return self._fail('At least one answer variant is required')
+            update['variants'] = variants
+        if 'category' in body:
+            update['category'] = str(body.get('category') or '').strip()[:60]
+        if 'enabled' in body:
+            update['enabled'] = bool(body.get('enabled'))
+        if 'priority' in body:
+            try:
+                update['priority'] = int(body.get('priority') or 0)
+            except (TypeError, ValueError):
+                return self._fail('priority must be a number')
+        await self.db.collection(quick_mod.COLLECTION).update_one(
+            {'_id': doc.get('_id')}, {'$set': update})
+        doc.update(update)
+        return self._ok(reply=self._quick_view(doc))
+
+    async def quick_replies_approve(self, request):
+        doc = await self._quick_doc(request.match_info['rid'])
+        if not doc:
+            return self._fail('Quick reply not found', 404)
+        if not (doc.get('triggers') or []) or not (doc.get('variants') or []):
+            return self._fail(
+                'Add a trigger question and an answer variant before approving')
+        update = {'status': 'approved', 'enabled': True,
+                  'updated_at': datetime.now(timezone.utc)}
+        await self.db.collection(quick_mod.COLLECTION).update_one(
+            {'_id': doc.get('_id')}, {'$set': update})
+        doc.update(update)
+        return self._ok(reply=self._quick_view(doc))
+
+    async def quick_replies_toggle(self, request):
+        doc = await self._quick_doc(request.match_info['rid'])
+        if not doc:
+            return self._fail('Quick reply not found', 404)
+        body = await self._json(request)
+        update = {'enabled': bool(body.get('enabled', not doc.get('enabled'))),
+                  'updated_at': datetime.now(timezone.utc)}
+        await self.db.collection(quick_mod.COLLECTION).update_one(
+            {'_id': doc.get('_id')}, {'$set': update})
+        doc.update(update)
+        return self._ok(reply=self._quick_view(doc))
+
+    async def quick_replies_delete(self, request):
+        rid = str(request.match_info['rid'])
+        doc = await self._quick_doc(rid)
+        if not doc:
+            return self._fail('Quick reply not found', 404)
+        coll = self.db.collection(quick_mod.COLLECTION)
+        result = await coll.delete_one({'_id': doc.get('_id')})
+        if not result.deleted_count:
+            return self._fail('Quick reply not found', 404)
+        await self.db.collection(quick_mod.USAGE_COLLECTION).delete_many(
+            {'entry_id': rid})
+        return self._ok(deleted=True)
 
     # ---- models ----
 
@@ -723,7 +3559,29 @@ class DashboardServer:
         model_id = str(body.get('model', '')).strip()
         base_url = str(body.get('base_url', '')).strip()
         name = str(body.get('name') or 'local').strip()
-        key = str(body.get('api_key') or 'not-needed').strip() or 'not-needed'
+        existing = next((m for m in self.cfg.models if m.name == name), None)
+        # Same endpoint + model id under a different name = a rename of
+        # that model (see below); its saved key carries over.
+        renamed_from = next(
+            (m for m in self.cfg.models
+             if m.name != name and m.model == model_id and base_url
+             and (m.base_url or '').rstrip('/') == base_url.rstrip('/')),
+            None)
+        provided_key = str(body.get('api_key') or '').strip()
+        key = provided_key or (existing.api_key if existing else '') \
+            or (renamed_from.api_key if renamed_from else '') or 'not-needed'
+        # The connect form has no chat-template-kwargs field: preserve the
+        # saved spec's kwargs instead of wiping them to {} (losing e.g.
+        # enable_thinking=false made every reply 3x slower).
+        kwargs_in = body.get('chat_template_kwargs')
+        if isinstance(kwargs_in, dict):
+            template_kwargs = kwargs_in
+        elif existing is not None:
+            template_kwargs = dict(existing.chat_template_kwargs or {})
+        elif renamed_from is not None:
+            template_kwargs = dict(renamed_from.chat_template_kwargs or {})
+        else:
+            template_kwargs = {}
         parsed = urlsplit(base_url)
         if not model_id or parsed.scheme not in ('http', 'https') or not parsed.netloc:
             return self._fail('A valid endpoint URL and model name are required')
@@ -733,11 +3591,20 @@ class DashboardServer:
                 'api_key': key,
                 'vision': bool(body.get('vision', False)),
                 'tools': bool(body.get('tools', True)),
+                'chat_template_kwargs': template_kwargs,
                 'prompt_price': float(body.get('prompt_price', 0) or 0),
                 'completion_price': float(body.get('completion_price', 0) or 0),
             })
         except Exception:
             return self._fail('Invalid model settings')
+        # A rename replaces the old entry in place instead of leaving a
+        # stale duplicate that would resurface as the "current" model
+        # after a refresh/restart.
+        if renamed_from is not None:
+            self.cfg.models = [m for m in self.cfg.models
+                               if m.name != renamed_from.name]
+            if self.cfg.default_model == renamed_from.name:
+                self.cfg.default_model = name
         use_default = body.get('set_default', True) is not False
         self.cfg.models = [m for m in self.cfg.models if m.name != name] + [spec]
         if use_default:
@@ -746,12 +3613,16 @@ class DashboardServer:
             if services is not None:
                 services.registry.default = name
         overrides = await load_overrides(self.db)
-        custom = [m for m in overrides.get('models', []) if m.get('name') != name]
+        custom = [m for m in overrides.get('models', [])
+                  if m.get('name') != name
+                  and (renamed_from is None
+                       or m.get('name') != renamed_from.name)]
         data = spec.model_dump()
         data['default'] = use_default
         custom.append(data)
         overrides['models'] = custom
-        if use_default:
+        if use_default or (renamed_from is not None
+                            and self.cfg.default_model == name):
             overrides['default_model'] = name
         await save_overrides(self.db, overrides)
         await self._rebuild_services()
@@ -764,6 +3635,20 @@ class DashboardServer:
         base_url = str(body.get('base_url', '')).strip().rstrip('/')
         model_id = str(body.get('model', '')).strip()
         key = str(body.get('api_key', '')).strip()
+        if not base_url or not model_id:
+            # No explicit target: fall back to the currently active model
+            # (used by the Settings live indicator + Test connection).
+            services = self._services()
+            if services is not None:
+                try:
+                    spec = await services.registry.spec_for_user(
+                        ADMIN_CHAT_USER_ID)
+                    base_url = base_url or (spec.base_url or '').rstrip('/')
+                    model_id = model_id or spec.model
+                    if not key:
+                        key = spec.api_key or ''
+                except Exception:
+                    pass
         parsed = urlsplit(base_url)
         if not model_id or parsed.scheme not in ('http', 'https') or not parsed.netloc:
             return self._fail('A valid endpoint URL and model name are required')
@@ -777,12 +3662,104 @@ class DashboardServer:
                                        headers=headers) as response:
                     data = await response.json()
                     status = response.status
-        except Exception:
-            return self._ok(ok=False, error='Could not reach the endpoint')
+        except Exception as exc:
+            return self._ok(ok=False, connected=False, model=model_id,
+                            base_url=base_url,
+                            error=f'Could not reach the endpoint ({type(exc).__name__})')
         ids = [m.get('id') for m in (data.get('data') or [])
                if isinstance(m, dict)]
-        return self._ok(ok=True, http_status=status, models=ids,
+        return self._ok(ok=True, connected=status < 400, http_status=status,
+                        models=ids, model=model_id, base_url=base_url,
                         found=model_id in ids)
+
+    # ---- media storage (any S3-compatible API, configured from the UI) ----
+
+    async def _media_storage_stored(self) -> dict:
+        overrides = await load_overrides(self.db)
+        stored = overrides.get('media_storage')
+        return stored if isinstance(stored, dict) else {}
+
+    async def _media_storage_client(self, body: dict | None = None):
+        from sirchatalot.storage import client_from_settings, decrypt_settings, merge_settings
+        stored = await self._media_storage_stored()
+        settings = decrypt_settings(merge_settings(stored, body)) if body else decrypt_settings(stored)
+        return client_from_settings(settings)
+
+    async def media_storage(self, request):
+        from sirchatalot.storage import (DEFAULT_BUCKET, StorageError,
+                                         S3Storage, merge_settings,
+                                         public_settings)
+        if request.method == 'GET':
+            return self._ok(storage=public_settings(await self._media_storage_stored()))
+        body = await self._json(request)
+        stored = await self._media_storage_stored()
+        merged = merge_settings(stored, body)
+        if not merged.get('bucket'):
+            merged['bucket'] = DEFAULT_BUCKET
+        try:
+            S3Storage(merged['endpoint'], merged['access_key_id'], 'x',
+                      merged['region'], merged['bucket'])
+        except StorageError as exc:
+            return self._fail(str(exc))
+        if not merged.get('access_key_id') or not merged.get('secret_access_key'):
+            return self._fail('Endpoint, Access Key ID and Secret Access Key are required')
+        overrides = await load_overrides(self.db)
+        overrides['media_storage'] = merged
+        await save_overrides(self.db, overrides)
+        return self._ok(storage=public_settings(merged))
+
+    async def media_storage_test(self, request):
+        from sirchatalot.storage import StorageError
+        body = await self._json(request)
+        try:
+            client = await self._media_storage_client(body or None)
+        except StorageError as exc:
+            return self._ok(ok=False, error=str(exc))
+        if not client.configured:
+            return self._ok(ok=False, error='Add the endpoint, Access Key ID and Secret Access Key first')
+        if not client.bucket:
+            client.bucket = 'sirchatalot-media'
+        try:
+            result = await client.test_connection()
+        except StorageError as exc:
+            return self._ok(ok=False, error=str(exc))
+        except Exception:
+            logger.exception('Media storage test failed')
+            return self._ok(ok=False, error='Could not reach the storage endpoint')
+        return self._ok(**result)
+
+    async def storage_object(self, request):
+        '''Stream one object from the configured S3/Filebase bucket.'''
+        from sirchatalot.storage import StorageError
+        bucket = str(request.query.get('bucket') or '')
+        key = str(request.query.get('key') or '')
+        if not bucket or not key or '..' in key.split('/'):
+            return self._fail('A valid bucket and key are required', 400)
+        try:
+            client = await self._media_storage_client()
+        except StorageError as exc:
+            return self._fail(str(exc), 502)
+        if client is None or not client.configured:
+            return self._fail('Media storage is not configured', 503)
+        try:
+            data = await client.for_bucket(bucket).get_object(key)
+        except StorageError as exc:
+            return self._fail(str(exc), 404 if 'HTTP 404' in str(exc) else 502)
+        content_type = mimetypes.guess_type(key)[0] or 'application/octet-stream'
+        return web.Response(body=data, content_type=content_type,
+                            headers={'Cache-Control': 'private, max-age=300'})
+
+    async def storage_media(self, request):
+        '''Media index: which media lives in MongoDB vs S3/Filebase.'''
+        user_id = request.query.get('user_id')
+        try:
+            limit = min(200, max(1, int(request.query.get('limit', '50'))))
+        except (TypeError, ValueError):
+            limit = 50
+        media = await self.db.list_media(
+            user_id=int(user_id) if user_id and str(user_id).lstrip('-').isdigit() else None,
+            limit=limit)
+        return self._ok(media=media)
 
     # ---- behaviour / features / tools ----
 
@@ -810,7 +3787,8 @@ class DashboardServer:
             message = str(body['system_message']).strip()
             await self._persona_store().save_persona({'master_prompt': message})
         for key in ('summarize_too_long', 'compact_threshold', 'keep_recent_messages',
-                    'moderation', 'image_size', 'end_user_id', 'max_session_length'):
+                    'moderation', 'image_size', 'end_user_id', 'max_session_length',
+                    'split_replies'):
             if key in body:
                 setattr(self.cfg.chat, key, body[key])
         chat = self.cfg.chat.model_dump()
@@ -834,23 +3812,97 @@ class DashboardServer:
             'audio': self.cfg.audio is not None,
         })
 
+    def _feature_original(self, attr):
+        '''Config object to restore when a feature is re-enabled.
+
+        The _base_cfg snapshot may already have the feature stripped
+        (boot applied a stored "off" flag), so fall back to a fresh
+        load_config() and finally to bare defaults for web.'''
+        original = getattr(self._base_cfg, attr, None)
+        if original is not None:
+            return original
+        try:
+            from sirchatalot.config import load_config
+            original = getattr(load_config(), attr, None)
+        except Exception:
+            original = None
+        if original is None and attr == 'web':
+            from sirchatalot.config import WebConfig
+            original = WebConfig()
+        return original
+
     async def features_save(self, request):
         body = await self._json(request)
         mapping = {
             'rag': 'files', 'files': 'files', 'memory': 'memory',
             'web': 'web', 'image': 'image_generation', 'audio': 'audio',
         }
-        flags = {}
+        stored = await load_overrides(self.db)
+        flags = dict(stored.get('features') or {})
         for key, attr in mapping.items():
             if key not in body:
                 continue
             enabled = bool(body[key])
-            original = getattr(self._base_cfg, attr)
+            original = self._feature_original(attr)
             setattr(self.cfg, attr, original if enabled else None)
             flags[attr] = enabled
         await self._overrides_update(features=flags)
         await self._rebuild_services()
         return await self.features(request)
+
+    async def automation_config(self, request):
+        '''Operator automation settings (calculator, deterministic
+        routing, chat teach, tool approvals) — all dashboard-editable.'''
+        from sirchatalot import automation as automation_mod
+        if request.method == 'GET':
+            return self._ok(**await automation_mod.get_config(self.db))
+        body = await self._json(request)
+        return self._ok(**await automation_mod.save_config(self.db, body))
+
+    async def lead_config(self, request):
+        '''Lead funnel configuration (labels, detection phrases,
+        prompt template) — see Audience → Lead Funnel.'''
+        from sirchatalot import leads as leads_mod
+        if request.method == 'GET':
+            return self._ok(**await leads_mod.get_config(self.db))
+        body = await self._json(request)
+        return self._ok(**await leads_mod.save_config(self.db, body))
+
+    async def chat_approve(self, request):
+        '''Approve/deny a paused sensitive tool call from the dashboard
+        (Telegram surfaces use inline buttons instead). The dashboard
+        operator is master, so no extra actor check is needed here.'''
+        from sirchatalot import approvals as approvals_mod
+        body = await self._json(request)
+        token = str(body.get('token') or '').strip()
+        if not token:
+            return self._fail('token is required')
+        record = await approvals_mod.get(self.db, token)
+        if record is None:
+            return self._fail('Approval request not found', 404)
+        if str(body.get('decision') or '').casefold() == 'deny':
+            decided = await approvals_mod.decide(
+                self.db, token, ADMIN_CHAT_USER_ID, False)
+            return self._ok(
+                status=(decided or {}).get('status'),
+                text='Denied — kuch execute nahi hua.')
+        decided = await approvals_mod.decide(
+            self.db, token, ADMIN_CHAT_USER_ID, True)
+        if not decided or decided.get('status') != 'approved' \
+                or not decided.get('transitioned'):
+            return self._ok(
+                status=(decided or {}).get('status'),
+                text=(f"Approve nahi ho paya (status: "
+                      f"{(decided or {}).get('status')})."))
+        services = self._services()
+        result = await approvals_mod.execute_approved(
+            self.db, record,
+            bot=getattr(self.application, 'bot', None),
+            groups=getattr(services, 'groups', None),
+            center=getattr(services, 'commands', None),
+            chat=getattr(services, 'chat', None))
+        return self._ok(status='executed', text=result.get('text') or '',
+                        images=len(result.get('images') or []))
 
     async def tools(self, request):
         from sirchatalot.tools import ToolContext, registry as tool_registry
@@ -1170,6 +4222,73 @@ class DashboardServer:
             await store.save_personal(body['personal'])
         return self._ok(**await self._persona_payload())
 
+    async def persona_profile_decode(self, request):
+        '''Decode a profile photo once with the current vision model and save
+        it (downscaled image + the AI's saved description) in the persona.'''
+        body = await self._json(request)
+        value = str(body.get('image') or body.get('data') or '')
+        if not value:
+            return self._fail('A profile photo is required')
+        services = self._services()
+        if services is None or services.chat is None:
+            return self._fail('Chat services are not ready', 503)
+        try:
+            raw = self._decode_data(value)
+        except RuntimeError as exc:
+            return self._fail(str(exc))
+        spec = await services.registry.spec_for_user(ADMIN_CHAT_USER_ID)
+        if not spec.vision:
+            return self._fail(
+                f'Current model ({spec.name}) does not support images. '
+                'Switch to a vision-capable model first.')
+        from sirchatalot.tg.utils import resize_image_b64
+        image_b64 = await resize_image_b64(raw, self.cfg.chat.image_size)
+        if not image_b64:
+            return self._fail('Could not read this image. '
+                              'Upload a valid JPG, PNG, WebP or GIF photo.')
+        description = await services.chat.describe_profile_image(
+            ADMIN_CHAT_USER_ID, image_b64)
+        if not description:
+            return self._fail('The current model could not decode this photo. '
+                              'Check the model endpoint and try again.', 502)
+        saved_image = f'data:image/jpeg;base64,{image_b64}'
+        jpeg_bytes = base64.b64decode(image_b64)
+        profile_value = saved_image
+        location = {'storage': 'mongodb', 'place': 'persona'}
+        storage_key = None
+        try:
+            client = await self._media_storage_client()
+        except Exception:
+            client = None
+        if client is not None and client.configured and client.bucket:
+            try:
+                storage_key = await client.put_object(
+                    'profile/profile.jpg', jpeg_bytes, 'image/jpeg')
+                profile_value = (
+                    f"/api/storage/object?bucket={quote(client.bucket, safe='')}"
+                    f"&key={quote(storage_key, safe='/')}")
+                location = {'storage': 'filebase', 'bucket': client.bucket,
+                            'key': storage_key}
+            except Exception:
+                logger.warning('Profile media storage upload failed; '
+                               'keeping the resized copy in MongoDB', exc_info=True)
+        await self._persona_store().save_persona({
+            'profile_image': profile_value,
+            'profile_description': description,
+        })
+        try:
+            import hashlib
+            await self.db.record_media(
+                user_id=ADMIN_CHAT_USER_ID, file_type='image',
+                file_size=len(jpeg_bytes), filename='profile.jpg',
+                file_unique_id='profile-' + hashlib.sha256(jpeg_bytes).hexdigest()[:32],
+                content_type='image/jpeg', location=location)
+        except Exception:
+            logger.warning('Could not record profile media index entry', exc_info=True)
+        return self._ok(profile_image=profile_value,
+                        profile_description=description,
+                        storage_key=storage_key)
+
     async def persona_prompt_preview(self, request):
         body = await self._json(request)
         prompt = str(body.get('prompt') or '').strip()
@@ -1188,7 +4307,7 @@ class DashboardServer:
                   'groups fields (global group defaults): group_mode (all|mentions), bot_muted, links_allowed, link_removal, abuse_removal, fraud_removal, bot_removal, flood_enabled, flood_limit (integer 1-100), flood_window_seconds (integer 1-300), blocked_keywords (array of strings), name, join_link, welcome_message, goodbye_message, notes. '
                   'personal fields: first_dm_welcome,use_hinglish,natural_hinglish,learning_from_corrections,personalised_replies,isolated_private_memory,no_group_join_pressure,full_memory_note. '
                   'runtime fields: style (only an existing style name from this list, or null: '
-                  + json.dumps(list(configured_styles)) + '), summarize_too_long (bool), moderation (bool), keep_recent_messages (integer 2-40), compact_threshold (number 0.1-1), image_size (integer > 0), end_user_id (bool), max_session_length (integer > 0 or null). '
+                  + json.dumps(list(configured_styles)) + '), summarize_too_long (bool), moderation (bool), keep_recent_messages (integer 2-40), compact_threshold (number 0.1-1), image_size (integer > 0), end_user_id (bool), max_session_length (integer > 0 or null), split_replies (bool; split long Telegram replies into short successive messages). '
                   'Omit every unspecified field. Use correct JSON types; facts, acknowledgements, endings, links and messages are arrays of strings. '
                   'Copy EVERY explicitly stated setting into its matching field, even when it appears in its own section of the instruction: include system_prompts when private or group instructions are stated, allowed_links when allowed links are listed, blocked_links when blocked links are listed, and set natural_hinglish separately from use_hinglish (a mirror-the-language instruction means natural_hinglish).')
         try:
@@ -1494,10 +4613,13 @@ class DashboardServer:
     async def groups(self, request):
         store = self._group_store()
         if request.method == 'GET':
+            # One defaults read for the whole list (effective_settings
+            # would re-read globals + the same record per group).
+            defaults = await store.global_settings()
             records = []
             for record in await store.list_groups():
                 chat_id = str(record.get('chat_id') or record.get('_id'))
-                effective = await store.effective_settings(chat_id)
+                effective = normalize_settings(record.get('settings'), defaults)
                 records.append({
                     'chat_id': chat_id,
                     'title': record.get('title') or '',
@@ -1505,14 +4627,156 @@ class DashboardServer:
                     'owner_ids': record.get('owner_ids') or [],
                     'business': record.get('business') or {},
                     'settings': effective,
+                    'bot_member_status': record.get('bot_member_status') or '',
+                    'last_checked_at': _json_safe(record.get('last_checked_at')),
+                    'left_at': _json_safe(record.get('left_at')),
                     'created_at': _json_safe(record.get('created_at')),
                 })
+            last_sync = await self.db.get_meta('groups_last_sync')
+            self._maybe_auto_sync_groups(last_sync)
             return self._ok(groups=records,
-                            defaults=await store.global_settings(),
+                            defaults=defaults,
                             owners=await store.global_owners(),
+                            last_group_sync=last_sync,
+                            syncing=bool(self._group_sync_running
+                                         or self._group_sync_lock.locked()),
                             keys=list(DEFAULT_GROUP_SETTINGS))
         body = await self._json(request)
         return await self._apply_group_body(body)
+
+    # ---- group membership sync ----
+
+    GROUP_SYNC_INTERVAL_SECONDS = 1800
+
+    def _maybe_auto_sync_groups(self, last_sync: str | None) -> None:
+        '''Kick off a background membership sync when the last one is stale.
+
+        Groups only enter the database when the bot is added (or speaks),
+        but nothing removed groups the bot later left or was kicked from —
+        or groups belonging to a previous bot token. A periodic live check
+        against Telegram (``getChatMember`` for the bot itself) marks those
+        ``left`` so the connected-groups lists stay truthful.
+        '''
+        bot = getattr(self.application, 'bot', None)
+        if bot is None or not hasattr(bot, 'get_chat_member') \
+                or not hasattr(bot, 'get_me'):
+            return
+        if self._group_sync_running or self._group_sync_lock.locked():
+            return
+        try:
+            last = datetime.fromisoformat(last_sync) if last_sync else None
+        except ValueError:
+            last = None
+        if last is not None and last.tzinfo is not None and (
+                datetime.now(timezone.utc) - last
+        ).total_seconds() < self.GROUP_SYNC_INTERVAL_SECONDS:
+            return
+        self._group_sync_running = True
+        task = asyncio.create_task(self._sync_groups_bg())
+        self._group_sync_tasks.add(task)
+        task.add_done_callback(self._group_sync_tasks.discard)
+
+    async def _sync_groups_bg(self) -> None:
+        try:
+            await self._sync_groups()
+        except RuntimeError:
+            pass  # a manual refresh is already running
+        except Exception:
+            logger.warning('Background group sync failed', exc_info=True)
+        finally:
+            self._group_sync_running = False
+
+    async def _sync_groups(self) -> dict:
+        if self._group_sync_lock.locked():
+            raise RuntimeError('Group refresh is already running')
+        async with self._group_sync_lock:
+            return await self._run_group_sync()
+
+    async def _run_group_sync(self) -> dict:
+        from telegram.error import BadRequest, ChatMigrated, Forbidden
+
+        store = self._group_store()
+        bot = getattr(self.application, 'bot', None)
+        if bot is None or not hasattr(bot, 'get_chat_member'):
+            raise RuntimeError('Bot is not connected yet')
+        try:
+            me = await asyncio.wait_for(bot.get_me(), timeout=15)
+        except Exception as exc:
+            raise RuntimeError(
+                'Could not identify the bot on Telegram') from exc
+        bot_id = int(me.id)
+        permanent = ('chat not found', 'member not found', 'user not found',
+                     'bot was kicked', 'chat_id is empty',
+                     'group chat was upgraded', 'not enough rights')
+        records = await store.list_groups()
+        checked = present = removed = errors = 0
+        for index, record in enumerate(records):
+            if index:
+                await asyncio.sleep(0.35)  # stay well under API flood limits
+            chat_id = str(record.get('chat_id') or record.get('_id') or '')
+            try:
+                chat_int = int(chat_id)
+            except ValueError:
+                errors += 1
+                continue
+            checked += 1
+            try:
+                member = await asyncio.wait_for(
+                    bot.get_chat_member(chat_int, bot_id), timeout=15)
+            except (BadRequest, Forbidden, ChatMigrated) as exc:
+                message = str(exc).casefold()
+                if isinstance(exc, ChatMigrated) or any(
+                        marker in message for marker in permanent):
+                    await store.mark_membership(
+                        chat_id, False, member_status='left')
+                    removed += 1
+                else:
+                    errors += 1
+                    logger.warning('Group check failed for %s: %s',
+                                   chat_id, message)
+                continue
+            except Exception as exc:
+                # Network/timeout/flood errors are transient: leave the
+                # record untouched — only a definitive Telegram answer
+                # (or a kicked/left status) may mark a group as removed.
+                errors += 1
+                logger.warning('Group check failed for %s: %s',
+                               chat_id, type(exc).__name__)
+                continue
+            status = str(getattr(member, 'status', '') or '')
+            is_present = status in ('creator', 'administrator', 'member',
+                                    'restricted')
+            title = ''
+            if is_present:
+                try:
+                    chat = await asyncio.wait_for(
+                        bot.get_chat(chat_int), timeout=15)
+                    title = getattr(chat, 'title', '') or ''
+                except Exception:
+                    logger.debug('Could not refresh title for group %s',
+                                 chat_id, exc_info=True)
+            await store.mark_membership(
+                chat_id, is_present, title=title, member_status=status)
+            if is_present:
+                present += 1
+            else:
+                removed += 1
+        if errors == 0:
+            await self.db.set_meta(
+                'groups_last_sync', datetime.now(timezone.utc).isoformat())
+        logger.info('Group sync done: checked=%s present=%s removed=%s '
+                    'errors=%s', checked, present, removed, errors)
+        return {'checked': checked, 'present': present,
+                'removed': removed, 'errors': errors, 'bot_id': bot_id}
+
+    async def groups_refresh(self, request):
+        try:
+            result = await self._sync_groups()
+        except RuntimeError as exc:
+            message = str(exc)
+            status = 409 if 'already running' in message else 502
+            return self._fail(message, status)
+        return self._ok(**result)
 
     async def _apply_group_body(self, body: dict):
         store = self._group_store()
@@ -1561,6 +4825,366 @@ class DashboardServer:
         body = await self._json(request)
         body['chat_id'] = chat_id
         return await self._apply_group_body(body)
+
+    async def group_tag_user(self, request):
+        '''Tag a group member in the group with an operator-typed message
+        plus a "Bot start karo" deep-link button, so group-only users can
+        open a private chat with the bot (after which DMs work).'''
+        chat_id = request.match_info['chat_id']
+        try:
+            chat_int = int(chat_id)
+        except (TypeError, ValueError):
+            return self._fail('Invalid group id')
+        body = await self._json(request)
+        uid_raw = str(body.get('user_id') or '').strip()
+        text = str(body.get('text') or '').strip()
+        if not uid_raw.isdigit() or int(uid_raw) <= 0:
+            return self._fail('Invalid user id')
+        if not text:
+            return self._fail('Message text is required')
+        if len(text) > 2000:
+            return self._fail('Message is too long (max 2000 characters)')
+        store = self._group_store()
+        if not await store.get_group(chat_int):
+            return self._fail('Group not found', 404)
+        settings = await store.effective_settings(chat_int)
+        if settings.get('bot_muted'):
+            return self._fail('Bot is muted in this group')
+        uid = int(uid_raw)
+        profile = await self.db.collection('users').find_one(
+            {'_id': uid}) or {}
+        full_name = str(profile.get('full_name') or '')
+        parts = full_name.split(' ', 1)
+        from types import SimpleNamespace as _NS
+        user_ns = _NS(id=uid, first_name=parts[0] if parts else '',
+                      last_name=parts[1] if len(parts) > 1 else '',
+                      username=str(profile.get('username') or ''))
+        rendered, html_mode = welcome_mod.render_welcome_text(
+            text, user=user_ns, group_name=str(
+                (await store.get_group(chat_int) or {}).get('title') or ''))
+        bot = getattr(self.application, 'bot', None)
+        if bot is None:
+            return self._fail('Telegram bot is not ready', 503)
+        bot_username = getattr(self, '_bot_username_cache', '') \
+            or getattr(bot, 'username', '') or ''
+        if not bot_username and hasattr(bot, 'get_me'):
+            try:
+                me = await asyncio.wait_for(bot.get_me(), timeout=5)
+                bot_username = getattr(me, 'username', '') or ''
+                if bot_username:
+                    self._bot_username_cache = bot_username
+            except Exception:
+                bot_username = ''
+        markup = None
+        if bot_username:
+            from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+            markup = InlineKeyboardMarkup([[
+                InlineKeyboardButton(
+                    'Bot start karo 💬',
+                    url=f'https://t.me/{bot_username}?start=dm_{uid}')]])
+        try:
+            await bot.send_message(
+                chat_id=chat_int, text=rendered[:4096],
+                parse_mode='HTML' if html_mode else None,
+                reply_markup=markup)
+        except Exception as exc:
+            return self._fail(
+                f'Could not tag the user in the group ({type(exc).__name__})')
+        return self._ok(sent=True, chat_id=str(chat_int), user_id=uid)
+
+    async def group_tag_all(self, request):
+        '''Tag every known member of the selected group in ONE message
+        (from the Group Welcome card): {mention} expands to all member
+        mentions (or they are prefixed when the template has no
+        {mention}), plus the card's inline button.'''
+        import html as _html
+        chat_id = request.match_info['chat_id']
+        try:
+            chat_int = int(chat_id)
+        except (TypeError, ValueError):
+            return self._fail('Invalid group id')
+        body = await self._json(request)
+        text = str(body.get('text') or '').strip()
+        if not text:
+            return self._fail('Message text is required')
+        if len(text) > 2000:
+            return self._fail('Message is too long (max 2000 characters)')
+        store = self._group_store()
+        group = await store.get_group(chat_int)
+        if not group:
+            return self._fail('Group not found', 404)
+        settings = await store.effective_settings(chat_int)
+        if settings.get('bot_muted'):
+            return self._fail('Bot is muted in this group')
+        bot = getattr(self.application, 'bot', None)
+        if bot is None:
+            return self._fail('Telegram bot is not ready', 503)
+        # Resolve bot identity once (username for the button, id to
+        # exclude the bot itself from the mentions).
+        bot_username = getattr(self, '_bot_username_cache', '') \
+            or getattr(bot, 'username', '') or ''
+        bot_id = getattr(bot, 'id', None)
+        if (not bot_username or bot_id is None) and hasattr(bot, 'get_me'):
+            try:
+                me = await asyncio.wait_for(bot.get_me(), timeout=5)
+                bot_username = bot_username or getattr(me, 'username', '') or ''
+                bot_id = bot_id if bot_id is not None else getattr(me, 'id', None)
+                if bot_username:
+                    self._bot_username_cache = bot_username
+            except Exception:
+                pass
+        raw_ids = (list(group.get('member_ids') or [])
+                   + list(group.get('owner_ids') or [])
+                   + list(group.get('whitelist_ids') or []))
+        member_ids = []
+        for raw in raw_ids:
+            try:
+                mid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if mid > 0 and mid != bot_id and mid not in member_ids:
+                member_ids.append(mid)
+        if not member_ids:
+            return self._fail(
+                'No known members to tag in this group yet — jo members '
+                'group mein bot se baat karenge, wo yahan tag honge')
+        profiles = {}
+        async for doc in self.db.collection('users').find(
+                {'_id': {'$in': member_ids}}):
+            profiles[doc.get('_id')] = doc
+        template = text.replace('\\n', '\n')
+        has_mention = '{mention}' in template
+        html_mode = has_mention or bool(
+            re.search(r'<\/?(b|i|u|s|code|pre|a)\b', template))
+        mentions = []
+        for mid in member_ids:
+            profile = profiles.get(mid) or {}
+            name = str(profile.get('full_name') or '') \
+                or str(profile.get('username') or '') or f'User {mid}'
+            username = str(profile.get('username') or '')
+            if html_mode:
+                mentions.append(
+                    f'<a href="tg://user?id={mid}">{_html.escape(name)}</a>')
+            else:
+                mentions.append(f'@{username}' if username else name)
+        group_name = str(group.get('title') or '')
+        member_count = len(member_ids)
+        get_count = getattr(bot, 'get_member_count', None)
+        if callable(get_count):
+            try:
+                member_count = await asyncio.wait_for(
+                    get_count(chat_int), timeout=5)
+            except Exception:
+                pass
+
+        def render_chunk(chunk_mentions):
+            values = {
+                '{mention}': ', '.join(chunk_mentions),
+                '{group_name}': _html.escape(group_name) if html_mode else group_name,
+                '{member_count}': str(member_count),
+                '{first_name}': '',
+                '{last_name}': '',
+                '{username}': '',
+            }
+            rendered = template
+            for token, value in values.items():
+                rendered = rendered.replace(token, value)
+            if not has_mention:
+                rendered = ', '.join(chunk_mentions) + '\n\n' + rendered
+            return rendered
+
+        # One Telegram message holds at most 4096 characters, which a
+        # large group's mentions easily exceed — split into as many
+        # templated messages as needed (usually exactly one).
+        chunks = []
+        current = []
+        for mention in mentions:
+            if current and len(render_chunk(current + [mention])) > 4096:
+                chunks.append(current)
+                current = [mention]
+            else:
+                current.append(mention)
+        if current:
+            chunks.append(current)
+        gdoc = await welcome_mod.get_group_welcome(
+            self.db, chat_int) or {}
+        label = str(body.get('button_label')
+                    or gdoc.get('button_label')
+                    or welcome_mod.DEFAULT_GROUP_BUTTON).strip()[:64] \
+            or welcome_mod.DEFAULT_GROUP_BUTTON
+        markup = None
+        if bot_username:
+            from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+            markup = InlineKeyboardMarkup([[
+                InlineKeyboardButton(
+                    label,
+                    url=f'https://t.me/{bot_username}'
+                        f'?start=welcome_{abs(chat_int)}')]])
+        sent_messages = 0
+        for chunk in chunks:
+            try:
+                await bot.send_message(
+                    chat_id=chat_int, text=render_chunk(chunk),
+                    parse_mode='HTML' if html_mode else None,
+                    reply_markup=markup)
+            except Exception as exc:
+                return self._fail(
+                    f'Could not tag all members in the group '
+                    f'({type(exc).__name__}; {sent_messages}/{len(chunks)} '
+                    'message(s) sent before the failure)')
+            sent_messages += 1
+        return self._ok(sent=True, tagged=len(member_ids),
+                        messages=sent_messages, chat_id=str(chat_int))
+
+    async def mtproto_settings(self, request):
+        '''MTProto app credentials (api_id/api_hash from my.telegram.org)
+        used to sync full group participant lists via bot-auth.
+        Partial saves only; the hash is write-only and never returned.'''
+        if request.method == 'POST':
+            body = await self._json(request)
+            if 'api_id' in body:
+                await self.db.set_meta(
+                    'mtproto_api_id',
+                    str(body.get('api_id') or '').strip())
+            hash_in = str(body.get('api_hash') or '').strip()
+            if hash_in:
+                await self.db.set_meta('mtproto_api_hash', hash_in)
+        return self._ok(
+            api_id=(await self.db.get_meta('mtproto_api_id') or '').strip(),
+            api_hash_configured=bool(
+                (await self.db.get_meta('mtproto_api_hash') or '').strip()))
+
+    async def _mtproto_participants(self, chat_id, api_id, api_hash,
+                                    bot_token):
+        '''Fetch every participant of a supergroup over MTProto using
+        BOT-token auth (channels.getParticipants — usable by bots, but
+        requires the bot to be a group admin). The HTTP Bot API has no
+        member-list method; this is the only way to enumerate silent
+        members. Returns plain dicts so callers stay decoupled.'''
+        from telethon import TelegramClient, utils
+        from telethon.sessions import MemorySession
+        client = TelegramClient(
+            MemorySession(), int(api_id), str(api_hash),
+            receive_updates=False, flood_sleep_threshold=0)
+        try:
+            started = client.start(bot_token=bot_token)
+            if asyncio.iscoroutine(started):
+                await started
+            entity = None
+            try:
+                entity = await client.get_entity(chat_id)
+            except Exception:
+                entity = None
+            if entity is None:
+                async for dialog in client.iter_dialogs():
+                    ent = dialog.entity
+                    try:
+                        if utils.get_peer_id(ent) == chat_id:
+                            entity = ent
+                            break
+                    except Exception:
+                        continue
+            if entity is None:
+                entity = utils.get_input_entity(chat_id)
+            participants = []
+            async for user in client.iter_participants(entity):
+                participants.append({
+                    'id': user.id,
+                    'first_name': getattr(user, 'first_name', '') or '',
+                    'last_name': getattr(user, 'last_name', '') or '',
+                    'username': getattr(user, 'username', '') or '',
+                    'is_bot': bool(getattr(user, 'bot', False)),
+                })
+            return participants
+        finally:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+
+    async def group_sync_members(self, request):
+        '''Sync the FULL Telegram participant list of a group (via
+        MTProto bot-auth) into member_ids + user identities, so
+        tag-all can target even members who never spoke/jailed after
+        the bot arrived.'''
+        chat_id = request.match_info['chat_id']
+        try:
+            chat_int = int(chat_id)
+        except (TypeError, ValueError):
+            return self._fail('Invalid group id')
+        store = self._group_store()
+        group = await store.get_group(chat_int)
+        if not group:
+            return self._fail('Group not found', 404)
+        api_id = (await self.db.get_meta('mtproto_api_id') or '').strip()
+        api_hash = (await self.db.get_meta('mtproto_api_hash') or '').strip()
+        if not api_id or not api_hash:
+            return self._fail(
+                'MTProto api_id/api_hash configured nahi hai — Settings '
+                '→ "Group member sync (MTProto)" me my.telegram.org se '
+                'app bana kar daalo')
+        bot_token = (self.cfg.telegram.token or '').strip()
+        if not bot_token:
+            return self._fail('Bot token configured nahi hai', 503)
+        try:
+            participants = await asyncio.wait_for(
+                self._mtproto_participants(
+                    chat_int, api_id, api_hash, bot_token), timeout=180)
+        except Exception as exc:
+            name = type(exc).__name__
+            if 'FloodWait' in name:
+                return self._fail(
+                    f'Telegram rate limit — {getattr(exc, "seconds", "?")}s '
+                    'baad dobara try karo', 429)
+            if 'ChatAdminRequired' in name:
+                return self._fail(
+                    'Bot ko is group ka admin hona chahiye participants '
+                    'list ke liye (CHAT_ADMIN_REQUIRED)')
+            if 'ApiIdInvalid' in name or 'ApiHashInvalid' in name \
+                    or 'ApiInvalid' in name:
+                return self._fail(
+                    'MTProto api_id/api_hash galat hai — my.telegram.org '
+                    'se dobara copy karke save karo')
+            if 'ChannelInvalid' in name or 'ChannelPrivate' in name:
+                return self._fail(
+                    'Group MTProto se nahi mila — bot is group ka '
+                    'member/admin hai?')
+            return self._fail(f'Member sync failed ({name})')
+        merged = []
+        for raw in (group.get('member_ids') or []):
+            try:
+                mid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if mid not in merged:
+                merged.append(mid)
+        before = len(merged)
+        synced = 0
+        for person in participants or []:
+            if person.get('is_bot'):
+                continue
+            try:
+                uid = int(person.get('id') or 0)
+            except (TypeError, ValueError):
+                continue
+            if uid <= 0:
+                continue
+            synced += 1
+            if uid not in merged:
+                merged.append(uid)
+            full_name = ' '.join(
+                p for p in (str(person.get('first_name') or ''),
+                            str(person.get('last_name') or '')) if p)
+            try:
+                await self.db.set_user_identity(
+                    uid, full_name, str(person.get('username') or ''))
+            except Exception:
+                logger.debug('Could not record synced member identity',
+                             exc_info=True)
+        await store.db.save_group(
+            chat_int, {'member_ids': merged[-1000:]})
+        return self._ok(sent=True, synced=synced, added=len(merged) - before,
+                        known=len(merged), chat_id=str(chat_int))
 
     # ---- command center ----
 
@@ -1675,10 +5299,9 @@ class DashboardServer:
 
     # ---- broadcasts / scheduled messages (dashboard features) ----
 
-    async def broadcasts(self, request):
-        if request.method == 'GET':
-            return self._ok(history=await self.db.list_broadcasts())
-        body = await self._json(request)
+    def _prepare_broadcast(self, body: dict):
+        '''Validate a broadcast body and build send() kwargs.
+        Returns (send_kwargs, media_token, image_token, error_response).'''
         actor = body.get('actor_id')
         if actor in (None, ''):
             actor = self.cfg.telegram.admin_id
@@ -1687,29 +5310,126 @@ class DashboardServer:
         try:
             actor = int(actor)
         except (TypeError, ValueError):
-            return self._fail('actor_id must be numeric')
+            return None, '', '', self._fail('actor_id must be numeric')
         try:
             delete_after = float(body.get('delete_after_seconds') or 0)
         except (TypeError, ValueError):
-            return self._fail('delete_after_seconds must be a number')
+            return None, '', '', self._fail('delete_after_seconds must be a number')
         if not 0 <= delete_after <= 86400:
-            return self._fail('delete_after_seconds must be between 0 and 86400')
+            return None, '', '', self._fail(
+                'delete_after_seconds must be between 0 and 86400')
         media = body.get('media')
         image_token = str(body.get('image_token') or '')
         if image_token:
-            media = self._ai_images.pop(image_token, None) or media
-        result = await self._broadcast_service().send(
-            actor_id=actor, kind=str(body.get('kind') or 'text'),
-            text=str(body.get('text') or ''), group_ids=body.get('group_ids'),
-            user_ids=body.get('user_ids'), all_users=bool(body.get('all_users')),
-            media=media, delete_after_seconds=delete_after,
-            audience=str(body.get('audience') or 'all'))
+            media = self._ai_images.get(image_token) or media
+        media_token = str(body.get('media_token') or '')
+        # Peek, don't pop: the staged token is only consumed after a
+        # successful send, so a failed broadcast can be retried as-is.
+        uploaded = self._broadcast_media.get(media_token) if media_token else None
+        kind = str(body.get('kind') or 'text')
+        if uploaded is not None:
+            stream = BytesIO(uploaded['data'])
+            stream.name = uploaded['filename']
+            media = stream
+            if kind in ('', 'text'):
+                kind = uploaded['kind']
+        # Staged media lives only in memory: after a bot restart (or the
+        # 30-minute staging expiry) the token is gone. Fail loudly here
+        # instead of sending a photo-kind broadcast with no media, which
+        # fails cryptically on every single target.
+        if media_token and uploaded is None and not media:
+            return None, media_token, image_token, self._fail(
+                'Staged media expired (the bot restarted or the staging '
+                'limit passed). Please attach the image again.')
+        if image_token and media is None:
+            return None, media_token, image_token, self._fail(
+                'Generated image expired. Please attach or generate it again.')
+        send_kwargs = {
+            'actor_id': actor, 'kind': kind,
+            'text': str(body.get('text') or ''),
+            'group_ids': body.get('group_ids'),
+            'user_ids': body.get('user_ids'),
+            'all_users': bool(body.get('all_users')),
+            'media': media, 'delete_after_seconds': delete_after,
+            'audience': str(body.get('audience') or 'all'),
+        }
+        return send_kwargs, media_token, image_token, None
+
+    def _consume_broadcast_tokens(self, media_token, image_token, result):
+        # Consume staged media only on a fully successful send. On any
+        # failure (including partial delivery) the token stays valid so
+        # the failed recipients can be resent with the same attachment.
+        if result.get('sent') and not result.get('failed'):
+            if media_token:
+                self._broadcast_media.pop(media_token, None)
+            if image_token:
+                self._ai_images.pop(image_token, None)
+
+    async def broadcasts(self, request):
+        if request.method == 'GET':
+            return self._ok(history=await self.db.list_broadcasts())
+        body = await self._json(request)
+        send_kwargs, media_token, image_token, err = \
+            self._prepare_broadcast(body)
+        if err is not None:
+            return err
+        result = await self._broadcast_service().send(**send_kwargs)
+        self._consume_broadcast_tokens(media_token, image_token, result)
         if not result.get('ok') and result.get('error'):
             return self._fail(result['error'])
         # Attempted broadcasts (even partly failed) are successful requests:
         # report counts instead of an ok:false body the client turns into a
         # cryptic "HTTP 200" error.
         return self._ok(**{k: v for k, v in result.items() if k != 'ok'})
+
+    async def broadcasts_stream(self, request):
+        '''NDJSON streaming variant of POST /api/broadcasts: one
+        {"type":"progress",...} line per target, then a final
+        {"type":"result",...} line. Validation errors still return a
+        plain JSON error before streaming starts.'''
+        body = await self._json(request)
+        send_kwargs, media_token, image_token, err = \
+            self._prepare_broadcast(body)
+        if err is not None:
+            return err
+        queue: asyncio.Queue = asyncio.Queue()
+
+        async def on_progress(payload):
+            await queue.put({'type': 'progress', **payload})
+
+        async def run():
+            try:
+                result = await self._broadcast_service().send(
+                    **send_kwargs, on_progress=on_progress)
+            except Exception:
+                logger.exception('Streaming broadcast failed')
+                await queue.put({'type': 'error',
+                                 'error': 'Broadcast failed unexpectedly'})
+                return
+            self._consume_broadcast_tokens(media_token, image_token, result)
+            await queue.put({
+                'type': 'result',
+                'result': {k: v for k, v in result.items() if k != 'ok'},
+                'ok': bool(result.get('ok')),
+                'error': result.get('error') or ''})
+
+        task = asyncio.create_task(run())
+        resp = web.StreamResponse(
+            status=200, headers={'Content-Type': 'application/x-ndjson'})
+        await resp.prepare(request)
+        try:
+            while True:
+                item = await queue.get()
+                await resp.write(
+                    (json.dumps(item, default=_json_safe) + '\n').encode())
+                if item.get('type') in ('result', 'error'):
+                    break
+        except (ConnectionResetError, asyncio.CancelledError):
+            task.cancel()
+        finally:
+            if not task.done():
+                task.cancel()
+        return resp
 
     async def broadcast_generate(self, request):
         '''Draft broadcast text (and optionally an AI image) from a topic.'''
@@ -1736,6 +5456,55 @@ class DashboardServer:
                 image_token = secrets.token_hex(8)
                 self._ai_images[image_token] = image_bytes
         return self._ok(text=text, image_token=image_token)
+
+    async def broadcast_upload(self, request):
+        '''Stage a local file for the next broadcast (token-based, memory only).'''
+        body = await self._json(request)
+        filename = str(body.get('filename') or 'upload')[:255]
+        if not str(body.get('data') or ''):
+            return self._fail('File data is required')
+        try:
+            data = self._decode_data(str(body['data']))
+        except RuntimeError as exc:
+            return self._fail(str(exc))
+        if not data:
+            return self._fail('The selected file is empty')
+        content_type = str(body.get('content_type') or
+                           mimetypes.guess_type(filename)[0] or
+                           'application/octet-stream')
+        kind = str(body.get('kind') or '').casefold()
+        if kind not in MEDIA_METHODS or kind == 'text':
+            if content_type.startswith('image/'):
+                kind = 'photo'
+            elif content_type.startswith('video/'):
+                kind = 'video'
+            else:
+                kind = 'document'
+        limit_mb = self.cfg.files.max_file_size_mb if self.cfg.files else 20
+        if len(data) > max(1, limit_mb) * 1024 * 1024:
+            return self._fail(f'File exceeds the {limit_mb} MB limit')
+        # Bound the staging cache so abandoned uploads cannot grow forever:
+        # drop stale tokens after 30 minutes and keep the whole cache under
+        # roughly 96 MB / 40 files.
+        now = time.monotonic()
+        for key, item in list(self._broadcast_media.items()):
+            if now - item.get('ts', now) > 1800:
+                self._broadcast_media.pop(key, None)
+        total = sum(len(item.get('data') or b'')
+                    for item in self._broadcast_media.values())
+        while self._broadcast_media and (
+                len(self._broadcast_media) >= 40
+                or total + len(data) > 96 * 1024 * 1024):
+            key = next(iter(self._broadcast_media))
+            total -= len(self._broadcast_media[key].get('data') or b'')
+            self._broadcast_media.pop(key, None)
+        token = secrets.token_hex(12)
+        self._broadcast_media[token] = {
+            'data': data, 'filename': filename,
+            'content_type': content_type, 'kind': kind, 'ts': now,
+        }
+        return self._ok(media_token=token, filename=filename,
+                        content_type=content_type, kind=kind, size=len(data))
 
     async def schedule(self, request):
         if request.method == 'GET':
@@ -2487,7 +6256,11 @@ class DashboardServer:
     # ---- lifecycle / routing ----
 
     def _app(self) -> web.Application:
-        app = web.Application()
+        # Uploads (chat images, RAG documents) arrive as base64 JSON, ~4/3 the
+        # raw file size; aiohttp's 1 MB default would reject real photos.
+        max_file_mb = self.cfg.files.max_file_size_mb if self.cfg.files else 20
+        client_max_size = max(32, int(max_file_mb * 4 / 3) + 8) * 1024 * 1024
+        app = web.Application(client_max_size=client_max_size)
         app.router.add_get('/', self.index)
         app.router.add_get('/dashboard.html', self.index)
         app.router.add_get('/telegram.html', self.telegram_page)
@@ -2509,6 +6282,8 @@ class DashboardServer:
             ('GET', '/api/config', self.config),
             ('GET', '/api/users', self.users),
             ('GET', '/api/users/{uid}', self.user_detail),
+            ('GET', '/api/users/{uid}/tool-toggles', self.user_tool_toggles),
+            ('POST', '/api/users/{uid}/tool-toggles', self.user_tool_toggles),
             ('GET', '/api/users/{uid}/files/{filename}', self.user_file),
             ('POST', '/api/users/{uid}/message', self.user_message),
             ('DELETE', '/api/users/{uid}', self.user_delete),
@@ -2520,6 +6295,49 @@ class DashboardServer:
             ('DELETE', '/api/users/{uid}/memories/{mid}', self.user_memories),
             ('GET', '/api/chat', self.chat),
             ('POST', '/api/chat', self.chat),
+            ('GET', '/api/chat/sessions', self.chat_sessions),
+            ('POST', '/api/chat/sessions', self.chat_sessions),
+            ('POST', '/api/chat/sessions/{sid}/rename', self.chat_session_rename),
+            ('DELETE', '/api/chat/sessions/{sid}', self.chat_session_delete),
+            ('GET', '/api/chat/tool-toggles', self.chat_tool_toggles),
+            ('POST', '/api/chat/tool-toggles', self.chat_tool_toggles),
+            ('GET', '/api/images/status', self.images_status),
+            ('GET', '/api/images/models', self.images_models),
+            ('POST', '/api/images/settings', self.images_settings),
+            ('POST', '/api/images/generate', self.images_generate),
+            ('GET', '/api/images/jobs/{job_id}', self.images_job),
+            ('GET', '/api/images/gallery', self.images_gallery),
+            ('GET', '/api/images/file/{rid}', self.images_file),
+            ('POST', '/api/images/{rid}/stage', self.images_stage),
+            ('DELETE', '/api/images/{rid}', self.images_delete),
+            ('POST', '/api/campaigns', self.campaigns_create),
+            ('GET', '/api/campaigns', self.campaigns_list),
+            ('GET', '/api/campaigns/{cid}', self.campaigns_get),
+            ('POST', '/api/campaigns/{cid}', self.campaigns_update),
+            ('POST', '/api/campaigns/{cid}/approve', self.campaigns_approve),
+            ('POST', '/api/campaigns/{cid}/duplicate', self.campaigns_duplicate),
+            ('DELETE', '/api/campaigns/{cid}', self.campaigns_delete),
+            ('POST', '/api/campaigns/{cid}/retry', self.campaigns_retry),
+            ('POST', '/api/campaigns/{cid}/regenerate', self.campaigns_regenerate),
+            ('POST', '/api/campaigns/{cid}/image/regenerate', self.campaigns_image_regenerate),
+            ('POST', '/api/campaigns/{cid}/image/upload', self.campaigns_image_upload),
+            ('POST', '/api/campaigns/{cid}/image/stage', self.campaigns_image_stage),
+            ('GET', '/api/campaigns/{cid}/reference', self.campaigns_reference),
+            ('GET', '/api/campaigns/{cid}/logo', self.campaigns_logo),
+            ('GET', '/api/campaigns/{cid}/image-bytes', self.campaigns_image_bytes),
+            ('GET', '/api/welcome/private', self.welcome_private),
+            ('POST', '/api/welcome/private', self.welcome_private),
+            ('GET', '/api/welcome/private/media', self.welcome_private_media),
+            ('GET', '/api/welcome/group', self.welcome_group),
+            ('POST', '/api/welcome/group', self.welcome_group),
+            ('GET', '/api/welcome/group/media', self.welcome_group_media),
+            ('GET', '/api/quick-replies', self.quick_replies_list),
+            ('POST', '/api/quick-replies', self.quick_replies_create),
+            ('POST', '/api/quick-replies/suggest-from-chats', self.quick_replies_suggest),
+            ('POST', '/api/quick-replies/{rid}', self.quick_replies_update),
+            ('POST', '/api/quick-replies/{rid}/approve', self.quick_replies_approve),
+            ('POST', '/api/quick-replies/{rid}/toggle', self.quick_replies_toggle),
+            ('DELETE', '/api/quick-replies/{rid}', self.quick_replies_delete),
             ('POST', '/api/chat/upload', self.chat_upload),
             ('POST', '/api/chat/{action}', self.chat_action),
             ('DELETE', '/api/chat', self.chat_clear),
@@ -2528,10 +6346,20 @@ class DashboardServer:
             ('POST', '/api/models/credentials', self.model_credentials),
             ('POST', '/api/models/connect', self.model_connect),
             ('POST', '/api/models/test', self.model_test),
+            ('GET', '/api/storage', self.media_storage),
+            ('POST', '/api/storage', self.media_storage),
+            ('POST', '/api/storage/test', self.media_storage_test),
+            ('GET', '/api/storage/media', self.storage_media),
+            ('GET', '/api/storage/object', self.storage_object),
             ('GET', '/api/behaviour', self.behaviour),
             ('POST', '/api/behaviour', self.behaviour_save),
             ('GET', '/api/features', self.features),
             ('POST', '/api/features', self.features_save),
+            ('GET', '/api/automation', self.automation_config),
+            ('POST', '/api/automation', self.automation_config),
+            ('GET', '/api/leads/config', self.lead_config),
+            ('POST', '/api/leads/config', self.lead_config),
+            ('POST', '/api/chat/approve', self.chat_approve),
             ('GET', '/api/tools', self.tools),
             ('POST', '/api/tools', self.tools_save),
             ('GET', '/api/rag', self.rag),
@@ -2555,10 +6383,17 @@ class DashboardServer:
             ('GET', '/api/persona', self.persona),
             ('POST', '/api/persona', self.persona),
             ('POST', '/api/persona/prompt-preview', self.persona_prompt_preview),
+            ('POST', '/api/persona/profile-decode', self.persona_profile_decode),
             ('GET', '/api/groups', self.groups),
             ('POST', '/api/groups', self.groups),
+            ('POST', '/api/groups-refresh', self.groups_refresh),
             ('GET', '/api/groups/{chat_id}', self.group_detail),
             ('POST', '/api/groups/{chat_id}', self.group_detail),
+            ('POST', '/api/groups/{chat_id}/tag-user', self.group_tag_user),
+            ('POST', '/api/groups/{chat_id}/tag-all', self.group_tag_all),
+            ('POST', '/api/groups/{chat_id}/sync-members', self.group_sync_members),
+            ('GET', '/api/settings/mtproto', self.mtproto_settings),
+            ('POST', '/api/settings/mtproto', self.mtproto_settings),
             ('POST', '/api/groups/{chat_id}/members/{user_id}', self.group_member_action),
             ('POST', '/api/groups/{chat_id}/messages/{message_id}', self.group_message_action),
             ('GET', '/api/commands', self.commands),
@@ -2570,7 +6405,9 @@ class DashboardServer:
             ('GET', '/api/invitations', self.invitations),
             ('GET', '/api/broadcasts', self.broadcasts),
             ('POST', '/api/broadcasts', self.broadcasts),
+            ('POST', '/api/broadcasts/stream', self.broadcasts_stream),
             ('POST', '/api/broadcasts/generate', self.broadcast_generate),
+            ('POST', '/api/broadcasts/upload', self.broadcast_upload),
             ('GET', '/api/schedule', self.schedule),
             ('POST', '/api/schedule', self.schedule),
             ('DELETE', '/api/schedule/{id}', self.schedule_delete),

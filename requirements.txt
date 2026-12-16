@@ -1,4 +1,5 @@
 python-telegram-bot>=21.0
+Telethon  # MTProto bot-auth: full group participant sync (channels.getParticipants)
 openai>=1.30.0
 tiktoken
 pydantic>=2.5
@@ -16,6 +17,7 @@ python-docx
 python-pptx
 Pillow
 aiohttp
+cryptography  # encrypts dashboard-stored secrets (S3 keys, MCP env) at rest
 BeautifulSoup4
 aiofiles
 # Optional, only for the `local` embeddings provider (ONNX MiniLM model);

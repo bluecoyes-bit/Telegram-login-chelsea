@@ -27,7 +27,7 @@ class FakeApplication:
         self.bot_data = {}
 
         class Bot:
-            async def set_my_commands(self, commands):
+            async def set_my_commands(self, commands, scope=None, **kwargs):
                 return True
         self.bot = Bot()
 

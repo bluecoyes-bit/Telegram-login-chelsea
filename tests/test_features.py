@@ -32,6 +32,21 @@ async def test_compact_creates_rolling_summary(db):
     assert usage.prompt_tokens > 0
 
 
+async def test_compact_archives_verbatim_history(db):
+    '''Folded messages are archived so the full chat stays viewable.'''
+    cfg = make_config(chat={'keep_recent_messages': 4})
+    manager, _registry = make_manager(db, [text_result('rolled-up summary')], cfg=cfg)
+    await manager._compact(long_history(10), user_id=42)
+    archived = await db.get_archived_history(42)
+    assert len(archived) == 16  # 20 verbatim - 4 recent tail
+    assert archived[0]['content'].startswith('question number 0')
+    # Re-archiving the same messages is a no-op (deduplicated by hash)
+    assert await db.archive_history(42, archived) == 0
+    # Deleting the history purges the archive too
+    await db.delete_history(42)
+    assert await db.get_archived_history(42) == []
+
+
 async def test_compact_is_incremental(db):
     cfg = make_config(chat={'keep_recent_messages': 2})
     manager, registry = make_manager(

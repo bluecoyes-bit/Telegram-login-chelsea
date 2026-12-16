@@ -21,6 +21,8 @@ logger = get_logger('tools')
 class ToolResult:
     for_model: str                          # appended as the role:"tool" message content
     images: list[bytes] = field(default_factory=list)  # media to send to the user
+    approval_token: str | None = None       # set when paused for human approval
+    approval_tool: str | None = None
 
 
 @dataclass
@@ -36,6 +38,16 @@ class ToolContext:
     url_summarize: bool = False
     rag_results: int = 4
     disabled: set[str] = field(default_factory=set)  # per-user disabled group keys
+    # Automation/operator tools + approval plumbing (optional; tools
+    # that need them degrade to "not available" when unset).
+    db: Any = None
+    groups: Any = None
+    center: Any = None
+    bot: Any = None
+    chat_id: int | None = None
+    automation: dict = field(default_factory=dict)
+    approval_handler: Any = None  # async (tool, args, ctx) -> token
+    is_master: bool = False
 
 
 Handler = Callable[..., Awaitable[ToolResult]]
@@ -107,6 +119,28 @@ class ToolRegistry:
                 raise ValueError('arguments must be an object')
         except (json.JSONDecodeError, ValueError) as e:
             return ToolResult(for_model=f'Invalid tool arguments: {e}')
+        # Human approval gate: configured sensitive tools pause here
+        # instead of executing. The caller surface collects the token
+        # (ToolResult.approval_token) and asks the actor to approve;
+        # execution later re-dispatches with an approval bypass.
+        auto = getattr(ctx, 'automation', None) or {}
+        approval_tools = auto.get('approval_tools') or []
+        bypass = set(auto.get('approval_bypass') or [])
+        if ctx.approval_handler is not None and name in approval_tools \
+                and name not in bypass:
+            try:
+                token = await ctx.approval_handler(name, args, ctx)
+            except Exception as exc:
+                logger.exception(f'Approval creation failed for tool {name}')
+                return ToolResult(
+                    for_model=f'Approval could not be created ({type(exc).__name__}). '
+                              'Tell the user to try again later.')
+            return ToolResult(
+                for_model=(f'Approval pending (token {token}). This action '
+                           'has NOT been executed yet. Tell the user '
+                           'approval is needed and they will see '
+                           'Approve/Deny buttons; do not claim it is done.'),
+                approval_token=token, approval_tool=name)
         try:
             if entry.pass_raw_args:
                 return await entry.handler(ctx, args)
@@ -129,7 +163,7 @@ def _ensure_tools_loaded() -> None:
     global _tools_loaded
     if not _tools_loaded:
         # importing the modules registers their tools via @registry.register decorators
-        from sirchatalot.tools import image_gen, memory_tool, rag_search, web  # noqa: F401
+        from sirchatalot.tools import automation_tools, calculator, image_gen, memory_tool, rag_search, web  # noqa: F401
         _tools_loaded = True
 
 

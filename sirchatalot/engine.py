@@ -143,6 +143,9 @@ class LLMEngine:
             kwargs['max_tokens'] = max_tokens
         if stop:
             kwargs['stop'] = stop
+        if self.spec.chat_template_kwargs:
+            kwargs['extra_body'] = {
+                'chat_template_kwargs': dict(self.spec.chat_template_kwargs)}
         try:
             response = await self.client.chat.completions.create(
                 model=self.spec.model,
