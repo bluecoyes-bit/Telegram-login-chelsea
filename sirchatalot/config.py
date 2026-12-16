@@ -83,6 +83,10 @@ class ModelSpec(StrictModel):
     tools: bool = False
     timeout_seconds: float = Field(default=120.0, gt=0)
     proxy: str | None = None
+    # Extra chat-template switches forwarded as ``extra_body.chat_template_kwargs``
+    # to OpenAI-compatible servers. Hybrid reasoning models (Qwen3 on llama.cpp)
+    # reply far faster with {"enable_thinking": false}.
+    chat_template_kwargs: dict = Field(default_factory=dict)
 
 
 class ChatConfig(StrictModel):
@@ -99,6 +103,9 @@ class ChatConfig(StrictModel):
     image_size: int = Field(default=512, gt=0)
     end_user_id: bool = True
     max_session_length: int | None = Field(default=None, gt=0)
+    # human-like delivery: long Telegram answers are split into 2-3 short
+    # messages sent one after another with typing delays between them.
+    split_replies: bool = True
 
 
 class StyleConfig(StrictModel):

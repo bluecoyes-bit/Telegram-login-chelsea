@@ -51,6 +51,13 @@ models:
   #   model: llama3.1
   #   base_url: http://localhost:11434/v1
   #   tools: true
+  # - name: local-qwen
+  #   model: qwen3-8b
+  #   base_url: http://localhost:8000/v1
+  #   vision: true
+  #   tools: true
+  #   # hybrid reasoning models answer much faster with thinking switched off:
+  #   chat_template_kwargs: {enable_thinking: false}
 
 default_model: gpt-4o-mini
 # On API errors/timeouts/rate limits the request is retried on these models in order.

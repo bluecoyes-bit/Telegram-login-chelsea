@@ -5,6 +5,7 @@ import asyncio
 import base64
 import contextlib
 import io
+import re
 
 import telegramify_markdown
 from telegram import Update
@@ -34,6 +35,50 @@ def split_for_telegram(text: str, limit: int = SOURCE_CHUNK_LENGTH) -> list[str]
     if text:
         parts.append(text)
     return parts
+
+
+def split_reply_chunks(text: str, max_parts: int = 3,
+                       min_chars: int = 280) -> list[str]:
+    '''Split a chat answer into 2-3 human-sized messages (reply splitting).
+
+    Short answers stay in one piece. Longer ones are broken at paragraph
+    boundaries (fenced code blocks are kept atomic), falling back to
+    sentence boundaries inside a single long paragraph, and packed towards
+    balanced parts so Telegram feels like successive short messages instead
+    of one formal block. Telegram's own length limit still applies later in
+    send_message via split_for_telegram.
+    '''
+    text = (text or '').strip()
+    if not text or len(text) <= min_chars:
+        return [text] if text else []
+    units = []
+    for segment in re.split(r'(?s)(```.*?```)', text):
+        segment = segment.strip()
+        if not segment:
+            continue
+        if segment.startswith('```'):
+            units.append(segment)
+        else:
+            units.extend(p.strip() for p in re.split(r'\n\s*\n', segment) if p.strip())
+    if len(units) <= 1:
+        units = [s.strip() for s in re.split(r'(?<=[.!?।])\s+', text) if s.strip()]
+    if len(units) <= 1:
+        return [text]
+    target = max(min_chars, -(-len(text) // max_parts))
+    parts = []
+    current = ''
+    for unit in units:
+        if not current:
+            current = unit
+        elif len(parts) < max_parts - 1 and len(current) + 1 + len(unit) > target:
+            parts.append(current)
+            current = unit
+        else:
+            current = f'{current}\n\n{unit}'
+    if current:
+        parts.append(current)
+    return parts[:max_parts] if len(parts) <= max_parts else (
+        parts[:max_parts - 1] + ['\n\n'.join(parts[max_parts - 1:])])
 
 
 async def send_message(update: Update, text: str, reply_to_message: bool = False) -> list:

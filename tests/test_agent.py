@@ -76,7 +76,9 @@ async def test_plain_turn(db):
     outcome = await run_turn(1, [{'role': 'user', 'content': 'hi'}], registry,
                              make_tools(), ToolContext(user_id=1))
     assert outcome.text == 'hello'
-    assert outcome.messages[-1] == {'role': 'assistant', 'content': 'hello'}
+    assert outcome.messages[-1]['role'] == 'assistant'
+    assert outcome.messages[-1]['content'] == 'hello'
+    assert outcome.messages[-1]['ts']  # assistant messages carry a timestamp
     assert outcome.usage.prompt_tokens == 10
 
 

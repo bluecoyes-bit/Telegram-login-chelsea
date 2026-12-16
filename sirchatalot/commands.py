@@ -313,19 +313,35 @@ class CommandCenter:
             return ROLE_GROUP_OWNER
         return ROLE_USER
 
+    def _admin_ids(self) -> set:
+        ids = set()
+        for value in (self.cfg.telegram.admin_id,
+                      *(self.cfg.telegram.admin_ids or [])):
+            try:
+                if value is not None:
+                    ids.add(int(value))
+            except (TypeError, ValueError):
+                continue
+        return ids
+
+    def _is_admin(self, user_id=None, role: str | None = None) -> bool:
+        '''Admins only: configured admin ids, master and group owners.'''
+        if user_id is not None:
+            try:
+                if int(user_id) in self._admin_ids():
+                    return True
+            except (TypeError, ValueError):
+                pass
+        return role in (ROLE_MASTER, ROLE_GROUP_OWNER)
+
     # ---- help ----
 
-    async def help_text(self, role: str = ROLE_USER) -> str:
-        # Customer-facing help is intentionally limited to the three commands
-        # exposed in the Telegram menu. Management commands stay available to
-        # owners/master through their own role-based help and the dashboard.
-        if role == ROLE_USER:
-            lines = ['Available commands:']
-            for name in ('start', 'help', 'websearch'):
-                settings = await self.get_settings(name)
-                if settings['enabled']:
-                    lines.append(f'/{name} - {settings["description"]}')
-            return '\n'.join(lines)
+    async def help_text(self, role: str = ROLE_USER, user_id=None) -> str:
+        # The available-commands list is sent to admins only (master and
+        # group owners, plus configured admin ids). Regular users get no
+        # command list at all — /start and /help stay silent about commands.
+        if not self._is_admin(user_id, role):
+            return ''
         lines = ['Available commands:']
         last = None
         for item in await self.all_view():
@@ -460,6 +476,63 @@ class CommandCenter:
 
     # ---- handlers ----
 
+    async def _private_welcome_on_start(self, ctx: CommandContext):
+        '''Configured private welcome for /start in private chat.
+
+        /start is an explicit action, so the welcome is re-sent on every
+        /start (unlike regular messages, which get it only once). The
+        claim stamp is still recorded on first /start so a later regular
+        message does not repeat it.
+
+        Returns:
+        - rendered text (str) to use as the /start reply when there is
+          no media, or when the media+caption send was not possible;
+        - None when the whole welcome was delivered as ONE media
+          message with the text as its caption (caller sends nothing else);
+        - '' when disabled/unavailable.'''
+        if ctx.chat_type != 'private' or ctx.bot is None:
+            return ''
+        try:
+            import html as _html
+            import re as _re
+            from types import SimpleNamespace
+
+            from sirchatalot import welcome as welcome_mod
+            cfg = await welcome_mod.get_private_welcome(self.db)
+            if not cfg['enabled'] or not (cfg['text'] or cfg['media']):
+                return ''
+            parts = (ctx.actor_name or '').split(' ', 1)
+            user = SimpleNamespace(
+                id=ctx.actor_id,
+                first_name=parts[0] if parts else '',
+                last_name=parts[1] if len(parts) > 1 else '',
+                username=ctx.username or '')
+            # Stamp if first time (result ignored: /start always sends).
+            await welcome_mod.claim_private_welcome(
+                self.db, ctx.actor_id)
+            rendered, html_mode = welcome_mod.render_welcome_text(
+                cfg['text'], user=user)
+            if cfg.get('media') and len(rendered) <= 1024:
+                # One attached message: media with the welcome as caption.
+                sent = await welcome_mod.send_media(
+                    ctx.bot, ctx.actor_id, cfg['media'], caption=rendered,
+                    parse_mode='HTML' if html_mode else None)
+                if sent:
+                    return None
+            elif cfg.get('media'):
+                # Caption too long for Telegram: media first, then the
+                # full text as the /start reply (only possible split).
+                await welcome_mod.send_media(ctx.bot, ctx.actor_id,
+                                             cfg['media'])
+            if html_mode:
+                # The /start reply path sends plain text; strip tags so
+                # mentions render as readable names instead of raw HTML.
+                rendered = _html.unescape(_re.sub(r'<[^>]+>', '', rendered))
+            return rendered.strip()
+        except Exception:
+            logger.debug('Private welcome on /start failed', exc_info=True)
+            return ''
+
     async def _cmd_start(self, ctx: CommandContext, settings: dict) -> CommandResult:
         await self.db.set_meta('bot_paused', '0')
         payload = (ctx.args[0] if ctx.args else '').strip()
@@ -469,15 +542,24 @@ class CommandCenter:
             text = await self.persona.render_message(
                 'dm_welcome', name=ctx.actor_name, bot_name=bot_name)
             return CommandResult(True, text)
-        text = await self.persona.render_message(
-            'welcome', name=ctx.actor_name, bot_name=bot_name)
+        welcome_result = await self._private_welcome_on_start(ctx)
+        if welcome_result is None:
+            # Welcome already delivered as one media+caption message.
+            return CommandResult(True, '')
+        text = welcome_result
+        if not text:
+            text = await self.persona.render_message(
+                'welcome', name=ctx.actor_name, bot_name=bot_name)
         if ctx.chat_type == 'private':
-            text += '\n\n' + await self.help_text(await self.role_for(ctx.actor_id))
+            help_text = await self.help_text(
+                await self.role_for(ctx.actor_id), ctx.actor_id)
+            if help_text:
+                text += '\n\n' + help_text
         return CommandResult(True, text)
 
     async def _cmd_help(self, ctx: CommandContext, settings: dict) -> CommandResult:
         role = await self.role_for(ctx.actor_id, ctx.chat_id)
-        text = await self.help_text(role)
+        text = await self.help_text(role, ctx.actor_id)
         if role == ROLE_USER:
             return CommandResult(True, text)
         cfg = self.cfg

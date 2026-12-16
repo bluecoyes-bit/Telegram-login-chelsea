@@ -32,6 +32,21 @@ async def test_compact_creates_rolling_summary(db):
     assert usage.prompt_tokens > 0
 
 
+async def test_compact_archives_verbatim_history(db):
+    '''Folded messages are archived so the full chat stays viewable.'''
+    cfg = make_config(chat={'keep_recent_messages': 4})
+    manager, _registry = make_manager(db, [text_result('rolled-up summary')], cfg=cfg)
+    await manager._compact(long_history(10), user_id=42)
+    archived = await db.get_archived_history(42)
+    assert len(archived) == 16  # 20 verbatim - 4 recent tail
+    assert archived[0]['content'].startswith('question number 0')
+    # Re-archiving the same messages is a no-op (deduplicated by hash)
+    assert await db.archive_history(42, archived) == 0
+    # Deleting the history purges the archive too
+    await db.delete_history(42)
+    assert await db.get_archived_history(42) == []
+
+
 async def test_compact_is_incremental(db):
     cfg = make_config(chat={'keep_recent_messages': 2})
     manager, registry = make_manager(
@@ -58,6 +73,32 @@ async def test_trim_preserves_rolling_summary(db):
     trimmed = manager._trim_one(messages)
     assert manager._is_summary(trimmed[1])
     assert trimmed[2] == {'role': 'assistant', 'content': 'b'}
+
+
+async def test_shrink_compacts_by_message_count_below_token_budget(db):
+    '''Long histories compact by count even when tokens are well under budget.'''
+    cfg = make_config(chat={'keep_recent_messages': 4})
+    manager, registry = make_manager(
+        db, [text_result('count-triggered summary')], cfg=cfg)
+    messages = long_history(30)  # 61 messages, only ~2k tokens (< 75% of 16k)
+    engine = registry.engines['primary']
+    shrunk, _ = await manager._shrink_if_needed(engine, messages)
+    assert len(shrunk) == 2 + 4
+    assert manager._is_summary(shrunk[1])
+    assert 'count-triggered summary' in shrunk[1]['content']
+    assert shrunk[-1] == messages[-1]
+
+
+async def test_shrink_trims_by_count_when_summarize_disabled(db):
+    from sirchatalot.chat_manager import MAX_HISTORY_MESSAGES
+    cfg = make_config(chat={'summarize_too_long': False})
+    manager, registry = make_manager(db, [], cfg=cfg)
+    messages = long_history(40)  # 81 messages, still under the token budget
+    engine = registry.engines['primary']
+    shrunk, _ = await manager._shrink_if_needed(engine, messages)
+    assert len(shrunk) <= MAX_HISTORY_MESSAGES
+    assert not any(manager._is_summary(m) for m in shrunk)
+    assert shrunk[-1] == messages[-1]
 
 
 # ---- memory ----

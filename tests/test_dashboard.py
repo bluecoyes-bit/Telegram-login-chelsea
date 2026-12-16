@@ -27,7 +27,7 @@ class FakeApplication:
         self.bot_data = {}
 
         class Bot:
-            async def set_my_commands(self, commands):
+            async def set_my_commands(self, commands, scope=None, **kwargs):
                 return True
         self.bot = Bot()
 
@@ -287,6 +287,60 @@ async def test_learning_run_endpoint(client, dashboard):
     assert body['history'][0]['count'] == 1
 
 
+async def test_telegram_token_masked_and_broadcast_generate(client, dashboard):
+    status, data = await jget(client, '/api/telegram', headers=headers())
+    assert status == 200
+    assert data['token_configured'] is True
+    assert data['token_masked'] == '••••oken'
+    assert data['bot_username'] == ''
+
+    server, _, _ = dashboard
+    engine = server._services().registry.engines['primary']
+    engine.script.insert(0, text_result('AI generated hello'))
+    status, generated = await jpost(
+        client, '/api/broadcasts/generate', {'prompt': 'Say hello warmly'},
+        headers=headers())
+    assert status == 200
+    assert 'AI generated hello' in generated['text']
+    assert generated['image_token'] == ''
+
+
+async def test_telegram_ai_plan_and_apply(client, dashboard):
+    server, db, _ = dashboard
+    await jpost(client, '/api/groups',
+                {'chat_id': '-100', 'title': 'Plan Group'}, headers=headers())
+    engine = server._services().registry.engines['primary']
+    engine.script.insert(0, text_result(json.dumps({
+        'summary': 'Enable flood, schedule daily hello, post greeting.',
+        'actions': [
+            {'action': 'set_setting', 'key': 'flood_enabled', 'value': True},
+            {'action': 'schedule_post', 'hour': 9, 'minute': 0, 'text': 'Daily hello'},
+            {'action': 'ban_user', 'user_id': 5},
+            {'action': 'post_message', 'text': 'Hello group'},
+        ]})))
+    status, plan = await jpost(client, '/api/telegram/ai-plan', {
+        'chat_id': '-100', 'instruction': 'Enable flood protection and post daily hello'},
+        headers=headers())
+    assert status == 200
+    assert [a['action'] for a in plan['actions']] == [
+        'set_setting', 'schedule_post', 'post_message']
+    assert plan['dropped'] == 1
+
+    status, applied = await jpost(client, '/api/telegram/ai-apply', {
+        'chat_id': '-100', 'actions': plan['actions']}, headers=headers())
+    assert status == 200
+    by_action = {r['action']: r for r in applied['results']}
+    assert by_action['set_setting']['ok'] is True
+    assert by_action['schedule_post']['ok'] is True
+    # the fake bot has no send_message: failure is reported, never faked
+    assert by_action['post_message']['ok'] is False
+    assert by_action['post_message']['error']
+    _, detail = await jget(client, '/api/groups/-100', headers=headers())
+    assert detail['settings']['flood_enabled'] is True
+    _, schedules = await jget(client, '/api/schedule', headers=headers())
+    assert any(s['text'] == 'Daily hello' for s in schedules['schedules'])
+
+
 async def test_prompt_preview_groups_and_auto_learn(client, dashboard, monkeypatch):
     server, db, _ = dashboard
     service = server._services()
@@ -324,6 +378,51 @@ async def test_prompt_preview_groups_and_auto_learn(client, dashboard, monkeypat
     assert groups['defaults']['welcome_message'] == 'Hi {name}, welcome!'
     assert groups['defaults']['flood_limit'] == 5
     assert groups['defaults']['blocked_keywords'] == ['spam']
+
+
+async def test_training_examples_api_workflow(client, dashboard):
+    _, db, _ = dashboard
+    status, added = await jpost(client, '/api/training/examples', {
+        'user_text': 'Where is your office?',
+        'model_reply': 'Our office is in Pune.',
+        'first_name': 'Manual'}, headers=headers())
+    assert status == 200 and added['example']['status'] == 'approved'
+    example_id = added['example']['id']
+
+    from datetime import datetime, timezone
+    await db.collection('training_examples').insert_one({
+        '_id': 'train_p1', 'id': 'train_p1', 'user_id': 5,
+        'first_name': '', 'user_text': 'Pending question here?',
+        'model_reply': 'Pending reply text.', 'source': 'telegram-group',
+        'status': 'pending', 'created_at': datetime.now(timezone.utc)})
+
+    status, listing = await jget(client, '/api/training/examples', headers=headers())
+    assert status == 200 and listing['total'] == 2
+    assert listing['counts'] == {'approved': 1, 'pending': 1, 'rejected': 0}
+    assert listing['auto_capture'] is True
+
+    status, _ = await jpost(client, f'/api/training/examples/{example_id}/status',
+                            {'status': 'rejected'}, headers=headers())
+    assert status == 200
+    _, exported = await jget(client, '/api/training/export?status=approved',
+                             headers=headers())
+    assert exported['count'] == 0
+    status, _ = await jpost(client, f'/api/training/examples/{example_id}/status',
+                            {'status': 'approved'}, headers=headers())
+    assert status == 200
+    _, exported = await jget(client, '/api/training/export?status=approved',
+                             headers=headers())
+    assert exported['count'] == 1 and 'Our office is in Pune.' in exported['content']
+
+    status, settings = await jpost(client, '/api/training/settings',
+                                   {'auto_capture': False}, headers=headers())
+    assert status == 200 and settings['auto_capture'] is False
+
+    response = await client.delete(f'/api/training/examples/{example_id}',
+                                   headers=headers())
+    assert response.status == 200
+    _, listing = await jget(client, '/api/training/examples', headers=headers())
+    assert listing['total'] == 1
 
 
 async def test_prompt_preview_folds_flat_persona_fields_and_new_styles(
@@ -637,6 +736,73 @@ async def test_rag_upload_search_and_delete(client, dashboard):
     assert deleted['deleted'] is True
     _, rag = await jget(client, '/api/rag', headers=headers())
     assert rag['files'] == []
+
+
+async def test_rag_text_insert_read_and_update(client, dashboard):
+    server, _, _ = dashboard
+
+    async def _no_summary(*args, **kwargs):
+        return ''
+
+    server._services().chat.summarize_text = _no_summary
+    status, data = await jpost(client, '/api/rag/upload', {
+        'filename': 'knowledge.txt', 'owner': '0',
+        'data': base64.b64encode('Delivery takes 2 to 4 days.'.encode()).decode(),
+    }, headers=headers())
+    assert status == 200
+
+    status, got = await jget(
+        client, '/api/rag/text?owner=0&filename=knowledge.txt', headers=headers())
+    assert status == 200
+    assert got['text'] == 'Delivery takes 2 to 4 days.'
+
+    # saving the same filename again replaces the indexed text
+    status, _ = await jpost(client, '/api/rag/upload', {
+        'filename': 'knowledge.txt', 'owner': '0',
+        'data': base64.b64encode('Returns are free within 7 days.'.encode()).decode(),
+    }, headers=headers())
+    assert status == 200
+    _, got = await jget(client, '/api/rag/text?owner=0&filename=knowledge.txt',
+                        headers=headers())
+    assert got['text'] == 'Returns are free within 7 days.'
+    _, found = await jpost(client, '/api/rag/search',
+                           {'query': 'free returns', 'owner': '0'}, headers=headers())
+    assert found['hits'] and found['hits'][0]['filename'] == 'knowledge.txt'
+    _, gone = await jpost(client, '/api/rag/search',
+                          {'query': 'Delivery days pan India', 'owner': '0'},
+                          headers=headers())
+    assert all('Delivery takes 2 to 4 days' not in h['text'] for h in gone['hits'])
+
+    status, _ = await jget(client, '/api/rag/text?owner=0&filename=missing.txt',
+                           headers=headers())
+    assert status == 404
+    status, _ = await jget(client, '/api/rag/text?owner=0&filename=brochure.pdf',
+                           headers=headers())
+    assert status == 400
+
+
+async def test_delete_user_removes_profile_history_and_memories(client, dashboard):
+    server, db, _ = dashboard
+    await db.set_user_identity(555001, 'Delete Me', 'delme')
+    await db.save_history(555001, [{'role': 'user', 'content': 'secret chat'}])
+    await db.add_memory(555001, 'likes tea', 10)
+    await db.add_stats(555001, messages_sent=3)
+    await db.set_user_identity(555002, 'Keep Me', 'keepme')
+    await db.save_history(555002, [{'role': 'user', 'content': 'keep this'}])
+
+    response = await client.delete('/api/users/555001', headers=headers())
+    assert response.status == 200
+    assert (await response.json())['deleted'] is True
+    assert await db.get_user_identity(555001) == (None, None)
+    assert await db.get_history(555001) is None
+    assert await db.list_memories(555001) == []
+    assert await db.get_stats(555001) is None
+    # the other user is untouched
+    assert await db.get_history(555002) == [{'role': 'user', 'content': 'keep this'}]
+    # the reserved dashboard actor and malformed ids cannot be deleted
+    for bad_uid in ('-999', 'abc'):
+        response = await client.delete(f'/api/users/{bad_uid}', headers=headers())
+        assert response.status == 400
 
 
 async def test_settings_persist_in_database(client, dashboard):

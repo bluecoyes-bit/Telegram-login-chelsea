@@ -155,7 +155,8 @@ async def test_user_profile_roundtrip(mongo):
     assert await db.get_selected_model(7) is None
     assert await db.get_style(7) is None
     assert await db.get_user_identity(7) == (None, None)
-    assert await db.get_disabled_tools(7) == set()
+    # brand-new users default to web search OFF until explicitly enabled
+    assert await db.get_disabled_tools(7) == {'web_search'}
     await db.set_selected_model(7, 'backup')
     await db.set_style(7, 'Knight')
     await db.set_user_identity(7, 'Alice', 'alice_tg')
@@ -359,8 +360,10 @@ async def test_chat_turn_after_migration_uses_mongo_state(mongo):
                               memory=MemoryStore(cfg.memory, db))
     outcome = await manager.process_text(1, 'hello')
     assert outcome.text == 'greetings!'
-    assert (await db.get_history(1))[-1] == {'role': 'assistant',
-                                             'content': 'greetings!'}
+    last = (await db.get_history(1))[-1]
+    assert (last['role'], last['content']) == ('assistant', 'greetings!')
+    # turns carry a display timestamp for the dashboard chat transcript
+    assert last.get('ts')
     assert (await db.get_stats(1))['messages_sent'] == 1
     assert await manager.undo(1) is True
     assert [m for m in (await db.get_history(1)) if m['role'] == 'user'] == []

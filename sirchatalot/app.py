@@ -9,6 +9,7 @@ import re
 import sys
 import time
 
+from telegram import BotCommandScopeChat, BotCommandScopeDefault, Update
 from telegram.error import InvalidToken
 from telegram.ext import (
     Application,
@@ -114,7 +115,8 @@ def build_services(cfg: AppConfig, db: Database) -> Services:
                        image_engine=image_engine, audio_engine=audio_engine,
                        web_search=web_search, url_opener=url_opener,
                        files_rag=files_rag, memory=memory, persona=persona,
-                       learning_collector=learning.collect)
+                       learning_collector=learning.collect,
+                       training_collector=learning.capture_turn)
     commands = CommandCenter(cfg, db, persona, groups)
     services = Services(cfg=cfg, db=db, registry=registry, chat=chat,
                         files_proc=files_proc, files_rag=files_rag,
@@ -377,11 +379,38 @@ def bot_commands(cfg: AppConfig) -> list[tuple[str, str]]:
 
 async def telegram_menu(cfg: AppConfig, db: Database) -> list[tuple[str, str]]:
     '''Customer-facing command menu: /start, /help, /websearch only.
-    
+
     Management commands remain available via dashboard and direct invocation,
     but are not exposed in the Telegram command menu for regular users.
     '''
     return bot_commands(cfg)
+
+
+def configured_admin_ids(cfg: AppConfig) -> list[int]:
+    '''Configured admin Telegram user ids (admin_id plus admin_ids).'''
+    ids: list[int] = []
+    for value in (cfg.telegram.admin_id, *(cfg.telegram.admin_ids or [])):
+        try:
+            admin_id = int(value)
+        except (TypeError, ValueError):
+            continue
+        if admin_id > 0 and admin_id not in ids:
+            ids.append(admin_id)
+    return ids
+
+
+async def set_command_menu(bot, cfg: AppConfig, db: Database) -> None:
+    '''Send the command menu to admins only.
+
+    The default scope gets an empty menu, so regular users see no command
+    list at all; each configured admin gets the /start, /help and /websearch
+    menu scoped to their own chat.
+    '''
+    commands = await telegram_menu(cfg, db)
+    await bot.set_my_commands([], scope=BotCommandScopeDefault())
+    for admin_id in configured_admin_ids(cfg):
+        await bot.set_my_commands(commands,
+                                  scope=BotCommandScopeChat(chat_id=admin_id))
 
 
 def register_handlers(application: Application) -> None:
@@ -410,12 +439,19 @@ def register_handlers(application: Application) -> None:
 
     application.add_handler(ChatMemberHandler(
         handlers.chat_member, ChatMemberHandler.CHAT_MEMBER))
+    # The bot's own join/promotion events arrive as my_chat_member updates.
+    application.add_handler(ChatMemberHandler(
+        handlers.chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
+    application.add_handler(MessageHandler(
+        filters.StatusUpdate.NEW_CHAT_MEMBERS, handlers.group_new_members))
 
     application.add_handler(CallbackQueryHandler(handlers.model_button, pattern=r'^model:'))
     application.add_handler(CallbackQueryHandler(handlers.style_button, pattern=r'^style:'))
     application.add_handler(CallbackQueryHandler(handlers.memory_button, pattern=r'^memory:'))
     application.add_handler(CallbackQueryHandler(handlers.tools_button, pattern=r'^tools:'))
     application.add_handler(CallbackQueryHandler(handlers.files_button, pattern=r'^files:'))
+    application.add_handler(CallbackQueryHandler(handlers.teach_button, pattern=r'^teach_(save|cancel):'))
+    application.add_handler(CallbackQueryHandler(handlers.tool_approval_button, pattern=r'^tool_(approve|deny):'))
 
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handlers.answer))
     application.add_handler(MessageHandler(
@@ -451,6 +487,9 @@ def build_application(cfg: AppConfig, db: Database,
                 legacy.pop('chat', None)
             await save_overrides(db, legacy)
         services = build_services(cfg, db)
+        services.chat.bot = application.bot
+        services.chat.groups = services.groups
+        services.chat.center = services.commands
         application.bot_data['services'] = services
         await dashboard_server.start()
         from sirchatalot.mcp_client import MCPManager
@@ -460,14 +499,17 @@ def build_application(cfg: AppConfig, db: Database,
         services.mcp_manager = mcp_manager
         application.bot_data['mcp_manager'] = mcp_manager
         try:
-            await application.bot.set_my_commands(await telegram_menu(cfg, db))
+            await set_command_menu(application.bot, cfg, db)
         except Exception:
             logger.exception('Could not set the bot command menu')
         await reindex_if_embeddings_changed(services)
         await ingest_common_files(services)
         from sirchatalot.broadcasts import ScheduleService
+        from sirchatalot.model_registry import summary_engine
         scheduler = ScheduleService(db, services.groups, application.bot,
-                                    admin_id=cfg.telegram.admin_id)
+                                    admin_id=cfg.telegram.admin_id,
+                                    engine=summary_engine(services.registry),
+                                    web_search=services.web_search)
         application.bot_data['scheduler'] = scheduler
         scheduler.start()
         learning_service = getattr(services, 'learning', None)
@@ -604,6 +646,7 @@ def run() -> None:
             # of dying when Telegram (or the proxy) is down at startup
             application.run_polling(poll_interval=net.poll_interval,
                                     timeout=int(net.poll_timeout),
+                                    allowed_updates=Update.ALL_TYPES,
                                     bootstrap_retries=-1)
         except InvalidToken:
             logger.critical('Invalid Telegram token')

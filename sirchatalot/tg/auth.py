@@ -72,7 +72,10 @@ async def check_user(update: Update, context: ContextTypes.DEFAULT_TYPE,
 
     # keep the stored identity fresh for the system-prompt context block
     try:
-        await services.db.set_user_identity(user.id, user.full_name, user.username)
+        chat = update.effective_chat
+        await services.db.set_user_identity(
+            user.id, user.full_name, user.username,
+            private=bool(chat and chat.type == 'private'))
     except Exception:
         logger.debug('Could not store user identity', exc_info=True)
 

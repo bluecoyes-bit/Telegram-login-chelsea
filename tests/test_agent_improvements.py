@@ -185,7 +185,8 @@ def test_describe_calls_labels():
         {'function': {'name': 'echo', 'arguments': 'broken{'}},
     ]
     text = describe_calls(calls)
-    assert 'cats' in text and 'https://x' in text and 'a.pdf' in text
+    assert 'Ek min. deti hun....' in text  # web-search status line (no query echo)
+    assert 'cats' not in text and 'https://x' in text and 'a.pdf' in text
     assert 'srv' in text and 'echo' in text
 
 

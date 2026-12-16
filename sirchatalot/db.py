@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from functools import wraps
 
 from gridfs import AsyncGridFSBucket
-from pymongo import ASCENDING, AsyncMongoClient, ReturnDocument
+from pymongo import ASCENDING, AsyncMongoClient, DESCENDING, ReturnDocument
 from pymongo.errors import OperationFailure, PyMongoError
 
 from sirchatalot.logging_setup import get_logger
@@ -125,13 +125,22 @@ COLLECTIONS = {
     'broadcasts': 'broadcasts',
     'scheduled_messages': 'scheduled_messages',
     'learning_history': 'learning_history',
+    'training_examples': 'training_examples',
     'web_search_history': 'web_search_history',
     'mcp_servers': 'mcp_servers',
+    'media_index': 'media_index',
+    'chat_history_archive': 'chat_history_archive',
+    'chat_sessions': 'chat_sessions',
 }
 
 # Namespaced ids inside the shared ``settings`` collection. Prefixing keeps the
 # whitelist/banlist documents (``_id`` = "whitelist"/"banlist") untouched.
 SETTING_PREFIX = 'cfg:'
+
+# Tool-group names controlled by the RAG / Web dashboard toggles. These are
+# registry group keys (see tools/__init__.py: group defaults to tool name).
+RAG_TOOL_GROUPS = frozenset({'semantic_search', 'read_file'})
+WEB_TOOL_GROUPS = frozenset({'web_search'})
 
 
 class MongoConfigurationError(RuntimeError):
@@ -274,9 +283,16 @@ class Database:
             ('web_tokens', 'token_hash', True),
             ('broadcasts', 'ts', False),
             ('learning_history', 'ts', False),
+            ('training_examples', 'status', False),
+            ('training_examples', 'created_at', False),
             ('scheduled_messages', 'enabled', False),
             ('web_search_history', [('user_id', ASCENDING), ('ts', ASCENDING)], False),
             ('mcp_servers', 'name', True),
+            ('media_index', 'user_id', False),
+            ('media_index', [('user_id', ASCENDING), ('file_unique_id', ASCENDING)], True),
+            ('chat_history_archive', 'history_key', False),
+            ('chat_sessions', [('owner_id', ASCENDING),
+                               ('updated_at', DESCENDING)], False),
         )
         for logical, keys, unique in specs:
             await self.collection(logical).create_index(keys, unique=unique)
@@ -341,10 +357,22 @@ class Database:
 
     @guard(None, write=True)
     async def set_user_identity(self, user_id: int, full_name: str | None,
-                                username: str | None) -> None:
+                                username: str | None, *,
+                                private: bool = False) -> None:
+        # Brand-new users start with the dashboard-configured default tool
+        # set (historically: RAG on, web search off). Existing documents
+        # are untouched ($setOnInsert only fires on insert).
+        # `private=True` (the update came from a private chat) also stamps
+        # private_seen_at — proof the user has opened a DM with the bot
+        # and can therefore receive broadcast DMs.
+        disabled = sorted(await self.new_user_disabled_tools())
+        fields = {'full_name': full_name, 'username': username}
+        if private:
+            fields['private_seen_at'] = self._now()
         await self.collection('users').update_one(
             {'_id': user_id},
-            {'$set': {'full_name': full_name, 'username': username}}, upsert=True)
+            {'$set': fields,
+             '$setOnInsert': {'disabled_tools': disabled}}, upsert=True)
 
     @guard((None, None))
     async def get_user_identity(self, user_id: int) -> tuple[str | None, str | None]:
@@ -352,9 +380,40 @@ class Database:
         return (doc.get('full_name'), doc.get('username')) if doc else (None, None)
 
     @guard(set())
+    async def new_user_disabled_tools(self) -> set[str]:
+        '''Tool groups a brand-new Telegram user starts with disabled.
+
+        Configurable in the dashboard (meta 'new_user_tool_defaults' as
+        JSON {"rag": bool, "web": bool}); defaults preserve the historical
+        policy: RAG on, web search off.
+        '''
+        rag_on, web_on = True, False
+        try:
+            raw = await self.get_meta('new_user_tool_defaults')
+            data = json.loads(raw) if raw else {}
+            if isinstance(data, dict):
+                rag_on = bool(data.get('rag', True))
+                web_on = bool(data.get('web', False))
+        except (TypeError, ValueError):
+            pass
+        disabled: set[str] = set()
+        if not rag_on:
+            disabled |= RAG_TOOL_GROUPS
+        if not web_on:
+            disabled |= WEB_TOOL_GROUPS
+        return disabled
+
+    @guard(set())
     async def get_disabled_tools(self, user_id: int) -> set[str]:
         doc = await self.collection('users').find_one({'_id': user_id})
-        disabled = doc.get('disabled_tools', []) if doc else []
+        if doc is None:
+            # No user document yet: the configured new-user defaults apply.
+            return await self.new_user_disabled_tools()
+        if 'disabled_tools' not in doc:
+            # Legacy user created before the default-off policy: keep their
+            # existing (enabled) behaviour until they toggle it themselves.
+            return set()
+        disabled = doc.get('disabled_tools', [])
         try:
             return set(json.loads(disabled) if isinstance(disabled, str) else disabled)
         except (TypeError, ValueError):
@@ -643,8 +702,57 @@ class Database:
     @guard(False, write=True)
     async def delete_history(self, user_id: int, scope: str | None = None) -> bool:
         key = self.history_key(user_id, scope)
+        await self.collection('chat_history_archive').delete_many(
+            {'history_key': key})
         result = await self.collection('chat_history').delete_one({'_id': key})
         return result.deleted_count > 0
+
+    @staticmethod
+    def _archive_message_hash(message: dict) -> str:
+        import hashlib
+        payload = json.dumps(message, sort_keys=True, default=str)
+        return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+
+    @guard(0, write=True)
+    async def archive_history(self, user_id: int, messages: list,
+                              scope: str | None = None) -> int:
+        '''Preserve verbatim messages that compaction/trimming is about to
+        drop from the live history, so the full chat stays viewable in the
+        dashboard even though the model only sees the rolling summary.
+        Returns how many new messages were archived (deduplicated).'''
+        if not messages:
+            return 0
+        key = self.history_key(user_id, scope)
+        seen = set()
+        async for doc in self.collection('chat_history_archive').find(
+                {'history_key': key}):
+            for msg in doc.get('messages') or []:
+                seen.add(self._archive_message_hash(msg))
+        fresh = []
+        for msg in messages:
+            digest = self._archive_message_hash(msg)
+            if digest in seen:
+                continue
+            seen.add(digest)
+            fresh.append(msg)
+        if not fresh:
+            return 0
+        await self.collection('chat_history_archive').insert_one({
+            'history_key': key, 'user_id': user_id, 'scope': scope,
+            'messages': fresh, 'archived_at': self._now(),
+        })
+        return len(fresh)
+
+    @guard(list)
+    async def get_archived_history(self, user_id: int,
+                                   scope: str | None = None) -> list:
+        '''Verbatim messages archived from compaction/trimming, oldest first.'''
+        key = self.history_key(user_id, scope)
+        out = []
+        async for doc in self.collection('chat_history_archive').find(
+                {'history_key': key}).sort('archived_at', ASCENDING):
+            out.extend(doc.get('messages') or [])
+        return out
 
     # ---- stats ----
 
@@ -729,17 +837,56 @@ class Database:
         result = await self.collection('files').delete_many({'owner': str(owner)})
         return result.deleted_count
 
-    # ---- GridFS: original uploaded documents ----
+    # ---- original uploaded documents (S3/Filebase when configured, else GridFS) ----
+
+    async def _media_client(self):
+        '''Configured S3/Filebase client, or None to use MongoDB GridFS.'''
+        try:
+            from sirchatalot.storage import load_client
+            return await load_client(self)
+        except Exception:
+            logger.warning('Media storage client unavailable; using MongoDB',
+                           exc_info=True)
+            return None
+
+    @guard(None)
+    async def _registry_blob_id(self, owner: str, filename: str):
+        doc = await self.collection('rag_documents').find_one(
+            {'_id': registry_key(str(owner), filename)})
+        return doc.get('blob_id') if doc else None
+
+    @staticmethod
+    def _parse_s3_blob(blob_id: str) -> tuple:
+        bucket, _, key = str(blob_id)[3:].partition('/')
+        return bucket, key
 
     @guard(None, write=True)
     async def put_document(self, owner: str, filename: str, data: bytes,
                            content_type: str | None = None,
                            source: str = 'upload', *, replace: bool = False,
                            register: bool = True):
-        '''Store an original document. Idempotent unless replace=True.'''
+        '''Store an original document. Idempotent unless replace=True.
+
+        When media storage (Filebase/S3) is configured in the dashboard the
+        bytes go to the bucket and the registry blob_id is ``s3:bucket/key``;
+        otherwise the existing GridFS behaviour is unchanged.
+        '''
         owner = str(owner)
         if not replace and await self.get_document(owner, filename) is not None:
             return await self.get_document_id(owner, filename)
+        client = await self._media_client()
+        if client is not None:
+            import mimetypes
+            key = f'documents/{owner}/{filename}'
+            await client.put_object(
+                key, data,
+                content_type or mimetypes.guess_type(filename)[0]
+                or 'application/octet-stream')
+            blob_id = f's3:{client.bucket}/{key}'
+            if register:
+                await self._upsert_rag_document(owner, filename,
+                                                blob_id=blob_id, source=source)
+            return blob_id
         file_id = await self._bucket.upload_from_stream(
             filename, data,
             metadata={'owner': owner, 'filename': filename,
@@ -757,19 +904,51 @@ class Database:
                 'metadata.owner': str(owner), 'filename': filename,
         }).sort('uploadDate', -1):
             return doc._id
-        return None
+        return await self._registry_blob_id(owner, filename)
 
     @guard(None)
     async def get_document(self, owner: str, filename: str) -> bytes | None:
         '''Fetch a document only for its owner (or the shared "common" owner).'''
+        blob_id = await self._registry_blob_id(owner, filename)
+        if blob_id and str(blob_id).startswith('s3:'):
+            client = await self._media_client()
+            if client is None:
+                return None
+            bucket, key = self._parse_s3_blob(str(blob_id))
+            try:
+                return await client.for_bucket(bucket).get_object(key)
+            except Exception:
+                logger.warning('Could not fetch document %s from media storage',
+                               filename, exc_info=True)
+                return None
         file_id = await self.get_document_id(owner, filename)
-        if file_id is None:
+        if file_id is None or (isinstance(file_id, str) and file_id.startswith('s3:')):
             return None
-        out = await self._bucket.open_download_stream(file_id)
+        try:
+            out = await self._bucket.open_download_stream(file_id)
+        except (KeyError, PyMongoError):
+            # The registry can still point at a blob that was already deleted
+            # (e.g. a failed ingest cleanup); treat it as a missing document.
+            logger.warning('Document %s is registered but its blob is gone',
+                           filename)
+            return None
         return await out.read()
 
     @guard(False, write=True)
     async def delete_document(self, owner: str, filename: str) -> bool:
+        blob_id = await self._registry_blob_id(owner, filename)
+        if blob_id and str(blob_id).startswith('s3:'):
+            client = await self._media_client()
+            if client is None:
+                return False
+            bucket, key = self._parse_s3_blob(str(blob_id))
+            try:
+                await client.for_bucket(bucket).delete_object(key)
+                return True
+            except Exception:
+                logger.warning('Could not delete document %s from media storage',
+                               filename, exc_info=True)
+                return False
         file_id = await self.get_document_id(owner, filename)
         if file_id is None:
             return False
@@ -782,6 +961,18 @@ class Database:
     @guard(0, write=True)
     async def delete_documents(self, owner: str) -> int:
         removed = 0
+        client = await self._media_client()
+        if client is not None:
+            async for doc in self.collection('rag_documents').find(
+                    {'owner': str(owner)}):
+                blob_id = doc.get('blob_id') or ''
+                if str(blob_id).startswith('s3:'):
+                    bucket, key = self._parse_s3_blob(str(blob_id))
+                    try:
+                        await client.for_bucket(bucket).delete_object(key)
+                        removed += 1
+                    except Exception:
+                        logger.error('delete_documents failed (media storage)')
         async for doc in self._bucket.find({'metadata.owner': str(owner)}):
             try:
                 await self._bucket.delete(doc._id)
@@ -790,6 +981,67 @@ class Database:
                 logger.error('delete_documents failed (PyMongoError)')
                 raise
         return removed
+
+    # ---- media index: which media lives in MongoDB vs S3/Filebase ----
+
+    @guard(None, write=True)
+    async def record_media(self, *, user_id, file_type, file_size=0,
+                           file_id='', file_unique_id='', filename='',
+                           content_type='', location=None) -> dict:
+        '''Upsert one media-index entry keyed by (user_id, file_unique_id).
+
+        Every entry carries the Telegram identifiers (file_id /
+        file_unique_id) plus one ``locations`` item per concrete copy, e.g.
+        ``{'storage': 'mongodb'}`` or
+        ``{'storage': 'filebase', 'bucket': '...', 'key': '...'}``.
+        Recording the same medium again merges locations by storage name.
+        '''
+        import uuid
+        unique = str(file_unique_id or file_id or uuid.uuid4().hex)
+        coll = self.collection('media_index')
+        query = {'user_id': int(user_id), 'file_unique_id': unique}
+        doc = await coll.find_one(query)
+        locations = list((doc or {}).get('locations') or [])
+        if location:
+            locations = [loc for loc in locations
+                         if loc.get('storage') != location.get('storage')]
+            locations.append(dict(location))
+        fields = {
+            'user_id': int(user_id),
+            'file_id': str(file_id or ''),
+            'file_unique_id': unique,
+            'file_type': str(file_type or ''),
+            'file_size': int(file_size or 0),
+            'filename': str(filename or ''),
+            'content_type': str(content_type or ''),
+            'locations': locations,
+            'updated_at': self._now(),
+        }
+        if doc is None:
+            fields['created_at'] = self._now()
+            await coll.insert_one(fields)
+        else:
+            for key in ('file_id', 'filename', 'content_type'):
+                if not fields[key]:
+                    fields[key] = doc.get(key) or ''
+            if not fields['file_size']:
+                fields['file_size'] = doc.get('file_size') or 0
+            await coll.update_one({'_id': doc['_id']}, {'$set': fields})
+        saved = await coll.find_one(query) or fields
+        return {k: v for k, v in saved.items() if k != '_id'}
+
+    @guard(list)
+    async def list_media(self, user_id=None, limit=100) -> list:
+        '''Newest media-index entries first, optionally for one user only.'''
+        query = {}
+        if user_id is not None:
+            query['user_id'] = int(user_id)
+        out = []
+        async for doc in self.collection('media_index').find(query).sort(
+                'created_at', -1).limit(int(limit)):
+            doc.pop('_id', None)
+            out.append(doc)
+        return out
 
     # ---- RAG documents / chunks ----
 
@@ -804,10 +1056,10 @@ class Database:
             set_fields['chunk_count'] = chunk_count
         if fingerprint is not None:
             set_fields['fingerprint'] = fingerprint
+        if blob_id is not None:
+            set_fields['blob_id'] = blob_id
         insert_fields = {'owner': owner, 'filename': filename,
                          'added_at': self._now()}
-        if blob_id is not None:
-            insert_fields['blob_id'] = blob_id
         if source is not None:
             insert_fields['source'] = source
         await self.collection('rag_documents').update_one(

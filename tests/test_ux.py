@@ -3,7 +3,11 @@
 import pytest
 
 from sirchatalot.config import UrlOpenConfig, WebSearchConfig
-from sirchatalot.tg.utils import SOURCE_CHUNK_LENGTH, split_for_telegram
+from sirchatalot.tg.utils import (
+    SOURCE_CHUNK_LENGTH,
+    split_for_telegram,
+    split_reply_chunks,
+)
 from sirchatalot.tools.web import (
     BraveSearch,
     DuckDuckGoSearch,
@@ -43,6 +47,37 @@ def test_split_for_telegram_prefers_paragraphs():
 def test_split_for_telegram_short_text():
     assert split_for_telegram('hello') == ['hello']
     assert split_for_telegram('') == []
+
+
+def test_split_reply_chunks_short_stays_single():
+    assert split_reply_chunks('Bas ek chhota jawab.') == ['Bas ek chhota jawab.']
+    assert split_reply_chunks('') == []
+
+
+def test_split_reply_chunks_long_paragraphs_split_human_sized():
+    paras = ['Word ' * 30 + f'section {i}.' for i in range(6)]
+    text = '\n\n'.join(paras)
+    parts = split_reply_chunks(text)
+    assert 2 <= len(parts) <= 3
+    assert all(len(p) <= 700 for p in parts)
+    joined = ' '.join(parts).replace('\n', ' ')
+    assert 'section 0' in joined and 'section 5' in joined
+
+
+def test_split_reply_chunks_keeps_code_fence_atomic():
+    fence = '```python\nprint("hello")\n\nprint("world")\n```'
+    text = ('Intro paragraph here. ' * 12) + '\n\n' + fence + '\n\n' + \
+        ('Closing paragraph here. ' * 12)
+    parts = split_reply_chunks(text)
+    assert any(fence in p for p in parts)
+    assert not any(p.count('```') == 1 for p in parts)  # never split a fence
+
+
+def test_split_reply_chunks_single_long_paragraph_uses_sentences():
+    text = ' '.join(f'Ye sentence number {i} hai jo thoda lamba hai.' for i in range(20))
+    parts = split_reply_chunks(text)
+    assert 2 <= len(parts) <= 3
+    assert 'sentence number 0' in parts[0] and 'sentence number 19' in parts[-1]
 
 
 # ---- retry / undo ----

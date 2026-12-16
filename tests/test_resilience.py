@@ -177,7 +177,7 @@ async def test_post_init_starts_and_post_shutdown_stops_the_watchdog(
     watchdog = ConnectionWatchdog(cfg.telegram.network, path=str(tmp_path / 'heartbeat'))
     application = build_application(cfg, db, watchdog)
 
-    async def fake_set_my_commands(bot, commands):
+    async def fake_set_my_commands(bot, commands, scope=None, **kwargs):
         return None
 
     # Startup tests use a fake bot token and must not wait on Telegram's network.

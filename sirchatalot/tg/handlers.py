@@ -1,7 +1,9 @@
 '''All Telegram command/message/callback handlers.'''
 
+import asyncio
 import os
 import re
+import time
 import uuid
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -9,6 +11,9 @@ from telegram.constants import ChatAction
 from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
+from sirchatalot import automation as automation_mod
+from sirchatalot import leads as leads_mod
+from sirchatalot import welcome as welcome_mod
 from sirchatalot.commands import CommandContext
 from sirchatalot.groups import GroupStore
 from sirchatalot.logging_setup import get_logger
@@ -19,6 +24,7 @@ from sirchatalot.tg.utils import (
     StatusReporter,
     resize_image_b64,
     send_message,
+    split_reply_chunks,
     typing_action,
 )
 
@@ -65,9 +71,42 @@ async def _reply_outcome(update: Update, context, outcome) -> None:
     for image_bytes in outcome.media:
         sent.append(await update.effective_message.reply_photo(photo=image_bytes))
     if outcome.text:
-        sent += await send_message(update, outcome.text,
-                                   reply_to_message=services.cfg.telegram.reply_to_message)
+        parts = split_reply_chunks(outcome.text) \
+            if getattr(services.cfg.chat, 'split_replies', False) else [outcome.text]
+        for index, part in enumerate(parts):
+            if index > 0:
+                # human-like pause between successive short messages
+                try:
+                    await context.bot.send_chat_action(
+                        chat_id=update.effective_chat.id, action=ChatAction.TYPING)
+                except Exception:
+                    logger.debug('Typing indicator before split reply failed',
+                                 exc_info=True)
+                await asyncio.sleep(min(0.7 + len(part) / 220.0, 2.5))
+            sent += await send_message(
+                update, part,
+                reply_to_message=(services.cfg.telegram.reply_to_message
+                                  and index == 0))
     _track(context, update.effective_user.id, sent)
+    # Sensitive tools paused for human approval: ask with buttons.
+    for pending in getattr(outcome, 'pending_approvals', None) or []:
+        token = pending.get('token')
+        if not token:
+            continue
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton(
+                '✅ Approve', callback_data=f'tool_approve:{token}'),
+            InlineKeyboardButton(
+                '❌ Deny', callback_data=f'tool_deny:{token}')]])
+        try:
+            await update.effective_message.reply_text(
+                '⚠️ <b>Approval required</b>\n'
+                f'Tool: <code>{pending.get("tool") or ""}</code>\n'
+                'Kuch abhi execute nahi hua. Sirf aap ya master admin '
+                'approve kar sakte hain.',
+                parse_mode='HTML', reply_markup=keyboard)
+        except Exception:
+            logger.debug('Could not send approval prompt', exc_info=True)
 
 
 # ---- shared command adapter ----
@@ -94,6 +133,78 @@ async def _is_group_admin(update, context) -> bool:
 
 async def _bot_paused(services) -> bool:
     return (await services.db.get_meta('bot_paused')) == '1'
+
+
+def _reply_context(update) -> dict | None:
+    '''Structured reference to the message this one replies to, if any.
+
+    Role is 'assistant' for bot messages and 'user' otherwise; the quoted
+    Telegram date is kept as ts so the bot can mention when it was sent.
+    '''
+    message = getattr(update, 'message', None)
+    quoted = getattr(message, 'reply_to_message', None) if message else None
+    if quoted is None:
+        return None
+    text = (getattr(quoted, 'text', None) or getattr(quoted, 'caption', None) or '').strip()
+    if not text:
+        if getattr(quoted, 'photo', None):
+            text = '[photo]'
+        elif getattr(quoted, 'document', None):
+            text = '[file]'
+        elif getattr(quoted, 'voice', None):
+            text = '[voice message]'
+        elif getattr(quoted, 'video', None) or getattr(quoted, 'video_note', None):
+            text = '[video]'
+        elif getattr(quoted, 'sticker', None):
+            text = '[sticker]'
+        else:
+            text = '[message]'
+    sender = getattr(quoted, 'from_user', None)
+    result = {
+        'role': 'assistant' if getattr(sender, 'is_bot', False) else 'user',
+        'text': ' '.join(text.split())[:300],
+    }
+    date = getattr(quoted, 'date', None)
+    if date is not None:
+        try:
+            result['ts'] = date.isoformat()
+        except Exception:
+            pass
+    return result
+
+
+async def _attach_quoted_photo(update, context, services) -> None:
+    '''Attach the photo this message replies to, so the model sees the exact
+    media being referenced (reply prefix carries only its caption text).'''
+    message = getattr(update, 'message', None)
+    quoted = getattr(message, 'reply_to_message', None) if message else None
+    photos = getattr(quoted, 'photo', None) if quoted else None
+    if not photos:
+        return
+    own_photos = getattr(message, 'photo', None) or []
+    if own_photos and photos[-1].file_unique_id == own_photos[-1].file_unique_id:
+        return  # the new photo already is the quoted one
+    try:
+        photo = photos[-1]
+        tg_file = await context.bot.get_file(photo.file_id)
+        image_bytes = await tg_file.download_as_bytearray()
+        image_b64 = await resize_image_b64(bytes(image_bytes),
+                                           services.cfg.chat.image_size)
+        if image_b64:
+            await services.chat.add_image(
+                update.effective_user.id, image_b64, file_id=photo.file_id,
+                file_unique_id=photo.file_unique_id,
+                file_size=photo.file_size or len(image_bytes))
+    except Exception:
+        logger.warning('Could not attach quoted photo for reply', exc_info=True)
+
+
+async def _record_media(services, **kwargs) -> None:
+    '''Best-effort media-index entry (MongoDB vs Filebase/S3 tracking).'''
+    try:
+        await services.db.record_media(**kwargs)
+    except Exception:
+        logger.warning('Could not record media index entry', exc_info=True)
 
 
 def _parse_command(text: str) -> tuple[str, list[str], str]:
@@ -401,6 +512,34 @@ async def style_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = get_services(context)
     chat = update.effective_chat
+    # Natural-language teach: a master/admin message starting with a
+    # configured teach phrase ("yaad rakho ke ...") becomes a
+    # confirm-before-save lesson proposal instead of a normal reply.
+    try:
+        _auto_cfg = await automation_mod.get_config(services.db)
+        _lesson = automation_mod.extract_teach(
+            update.message.text if update.message else '', _auto_cfg)
+    except Exception:
+        _lesson = None
+    if _lesson:
+        _allowed = _actor_is_master(services, update.effective_user.id)
+        if not _allowed and _is_group_chat(chat):
+            _allowed = await _is_group_admin(update, context)
+        if _allowed:
+            _token = uuid.uuid4().hex[:16]
+            _pending_teach[_token] = {
+                'actor_id': update.effective_user.id,
+                'lesson': _lesson, 'ts': time.time()}
+            _keyboard = InlineKeyboardMarkup([[
+                InlineKeyboardButton(
+                    '💾 Save lesson', callback_data=f'teach_save:{_token}'),
+                InlineKeyboardButton(
+                    '❌ Cancel', callback_data=f'teach_cancel:{_token}')]])
+            await update.effective_message.reply_text(
+                f'📚 Ye lesson save karun?\n\n“{_lesson}”\n\n'
+                'Confirm karne par hi save hoga.',
+                reply_markup=_keyboard)
+            return
     scope = history_id = group = None
     if _is_group_chat(chat):
         if not await _group_message_allowed(update, context, services):
@@ -412,13 +551,100 @@ async def answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         history_id = chat.id
     elif await _bot_paused(services):
         return
+    if not _is_group_chat(chat):
+        # Private welcome: fires once per user (atomic claim in MongoDB),
+        # then the normal AI pipeline continues with the original message.
+        try:
+            await welcome_mod.maybe_send_private_welcome(
+                services.db, context.bot, update.effective_user)
+        except Exception:
+            logger.debug('Private welcome failed', exc_info=True)
+        try:
+            await leads_mod.set_flag(services.db, update.effective_user.id,
+                                     'dm_nudged')
+        except Exception:
+            logger.debug('Lead dm_nudged flag failed', exc_info=True)
     status = StatusReporter(update)
     async with typing_action(context, update.effective_chat.id):
+        await _attach_quoted_photo(update, context, services)
         outcome = await services.chat.process_text(
             update.effective_user.id, update.message.text, on_status=status,
-            scope=scope, history_id=history_id, group=group)
+            scope=scope, history_id=history_id, group=group,
+            reply_to=_reply_context(update), include_sources=False,
+            rag_grounded=bool(group and group.get('group_mode')
+                              == 'all_except_admins'))
     await status.cleanup()
     await _reply_outcome(update, context, outcome)
+
+
+# ---- group knowledge capture: transcript buffered per group, then
+# stored + RAG-indexed as owner 'group:<chat_id>' / 'transcript.txt' so
+# group answers can ground on this group's own content (see
+# ChatManager rag_owner plumbing). Capture happens before the reply
+# gate, so even messages the bot does not answer (e.g. from admins in
+# all_except_admins mode) still land in knowledge. Moderated/flooded
+# messages return earlier and are never captured.
+_group_transcript_buffers: dict = {}
+_group_transcript_last_flush: dict = {}
+GROUP_TRANSCRIPT_FLUSH_EVERY = 20
+GROUP_TRANSCRIPT_FLUSH_SECONDS = 300
+GROUP_TRANSCRIPT_MAX_LINES = 400
+
+
+async def _flush_group_transcript(services, chat_id) -> None:
+    key = str(chat_id)
+    lines = _group_transcript_buffers.pop(key, [])
+    _group_transcript_last_flush[key] = time.time()
+    if not lines:
+        return
+    db = getattr(services, 'db', None)
+    if db is None:
+        return
+    owner = f'group:{chat_id}'
+    filename = 'transcript.txt'
+    existing = ''
+    try:
+        blob = await db.get_document(owner, filename)
+        if blob:
+            existing = blob.decode('utf-8', 'replace')
+    except Exception:
+        logger.debug('Could not read group transcript', exc_info=True)
+    kept = (existing.splitlines() + lines)[-GROUP_TRANSCRIPT_MAX_LINES:]
+    combined = '\n'.join(kept)
+    try:
+        # register+replace: the transcript must stay readable via
+        # get_document across flushes (S3-backed storage resolves blobs
+        # through the registry) and overwrite the previous revision.
+        await db.put_document(owner, filename, combined.encode('utf-8'),
+                              source='group-transcript', register=True,
+                              replace=True)
+    except Exception:
+        logger.debug('Could not store group transcript', exc_info=True)
+        return
+    rag = getattr(services, 'files_rag', None)
+    if rag is not None:
+        try:
+            await rag.process_text(combined, user_id=owner, filename=filename)
+        except Exception:
+            logger.debug('Could not index group transcript', exc_info=True)
+
+
+async def _capture_group_message(services, chat, sender, text) -> None:
+    if chat is None or sender is None:
+        return
+    clean = ' '.join(str(text or '').split())[:500]
+    if not clean:
+        return
+    name = (getattr(sender, 'first_name', '') or getattr(sender, 'username', '')
+            or str(getattr(sender, 'id', '') or ''))
+    key = str(chat.id)
+    buf = _group_transcript_buffers.setdefault(key, [])
+    buf.append(f'{name}: {clean}')
+    last_flush = _group_transcript_last_flush.get(key)
+    if len(buf) >= GROUP_TRANSCRIPT_FLUSH_EVERY or (
+            last_flush is not None
+            and time.time() - last_flush > GROUP_TRANSCRIPT_FLUSH_SECONDS):
+        await _flush_group_transcript(services, chat.id)
 
 
 async def _group_message_allowed(update, context, services) -> bool:
@@ -434,12 +660,12 @@ async def _group_message_allowed(update, context, services) -> bool:
     behaviour = await persona.get_behaviour() if persona else {}
     learning = await persona.get_learning() if persona else {}
     is_admin = await _is_group_admin(update, context)
+    # Raw Telegram admin status (before the whitelist upgrade below):
+    # the all_except_admins reply mode gates on real admins only.
+    telegram_admin = is_admin
     sender = update.effective_user
     if sender is not None:
-        try:
-            await groups.add_member(chat.id, sender.id)
-        except Exception:
-            logger.debug('Could not record group member', exc_info=True)
+        await _record_group_member(services, chat, sender)
         if not is_admin:
             try:
                 is_admin = await groups.is_whitelisted(chat.id, sender.id)
@@ -467,7 +693,7 @@ async def _group_message_allowed(update, context, services) -> bool:
             if url:
                 button_urls.append(url)
     moderation_text = '\n'.join(
-        [message.text or ''] + button_urls)
+        [message.text or message.caption or ''] + button_urls)
     actions = GroupStore.moderate(
         moderation_text, settings, is_admin=is_admin,
         sender_is_bot=bool(sender and sender.is_bot), is_self=False,
@@ -485,17 +711,32 @@ async def _group_message_allowed(update, context, services) -> bool:
                 sender.id if sender else 0, str(action.get('reason')))
         except Exception:
             logger.debug('Could not log group moderation', exc_info=True)
+        if sender is not None:
+            try:
+                await leads_mod.set_flag(services.db, sender.id, 'contained')
+            except Exception:
+                logger.debug('Lead contained flag failed', exc_info=True)
         return False
-    text = message.text or ''
+    text = message.text or message.caption or ''
     mentioned = bool(
         context.bot.username
         and f'@{context.bot.username}'.casefold() in text.casefold())
     reply = message.reply_to_message
     reply_to_bot = bool(
         reply and reply.from_user and reply.from_user.id == context.bot.id)
+    # Keep group content in knowledge (even when the bot will not reply
+    # to this message, e.g. an admin in all_except_admins mode).
+    if not settings.get('bot_muted'):
+        try:
+            await _capture_group_message(services, chat, sender, text)
+        except Exception:
+            logger.debug('Group transcript capture failed', exc_info=True)
+    # Media without any text/caption still counts as content for gating.
     return GroupStore.should_reply(
-        text, settings, is_reply_to_bot=reply_to_bot, mentioned=mentioned,
-        is_bot=bool(sender and sender.is_bot), behaviour=behaviour)
+        text or 'media', settings, is_reply_to_bot=reply_to_bot,
+        mentioned=mentioned,
+        is_bot=bool(sender and sender.is_bot), behaviour=behaviour,
+        is_admin=telegram_admin)
 
 
 @is_authorized
@@ -505,7 +746,8 @@ async def retry_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     user_id = update.effective_user.id
     status = StatusReporter(update)
     async with typing_action(context, update.effective_chat.id):
-        outcome = await services.chat.retry(user_id, on_status=status)
+        outcome = await services.chat.retry(user_id, on_status=status,
+                                            include_sources=False)
     await status.cleanup()
     if outcome is None:
         await update.effective_message.reply_text('Nothing to retry yet.')
@@ -531,6 +773,9 @@ async def undo_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 @is_authorized
 async def answer_voice_or_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = get_services(context)
+    if _is_group_chat(update.effective_chat) and not await _group_message_allowed(
+            update, context, services):
+        return
     if services.chat.audio_engine is None:
         await update.effective_message.reply_text('Sorry, speech-to-text is not available.')
         return
@@ -544,8 +789,18 @@ async def answer_voice_or_video(update: Update, context: ContextTypes.DEFAULT_TY
         status = StatusReporter(update)
         try:
             await tg_file.download_to_drive(custom_path=file_path)
+            await _record_media(
+                services, user_id=update.effective_user.id,
+                file_type='voice' if update.message.voice else 'video',
+                file_size=getattr(media, 'file_size', 0) or 0,
+                file_id=getattr(media, 'file_id', ''),
+                file_unique_id=getattr(media, 'file_unique_id', ''),
+                content_type='audio/ogg' if update.message.voice else 'video/mp4',
+                location={'storage': 'telegram'})
             result = await services.chat.process_audio(update.effective_user.id, file_path,
-                                                       on_status=status)
+                                                       on_status=status,
+                                                       reply_to=_reply_context(update),
+                                                       include_sources=False)
         finally:
             await status.cleanup()
             if os.path.exists(file_path):
@@ -560,6 +815,14 @@ async def answer_voice_or_video(update: Update, context: ContextTypes.DEFAULT_TY
 @is_authorized
 async def process_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = get_services(context)
+    scope = history_id = group = None
+    if _is_group_chat(update.effective_chat):
+        if not await _group_message_allowed(update, context, services):
+            return
+        scope = f'group:{update.effective_chat.id}'
+        history_id = update.effective_chat.id
+        if getattr(services, 'groups', None) is not None:
+            group = await services.groups.effective_settings(history_id)
     user_id = update.effective_user.id
     spec = await services.registry.spec_for_user(user_id)
     if not spec.vision:
@@ -572,7 +835,12 @@ async def process_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         image_bytes = await tg_file.download_as_bytearray()
         image_b64 = await resize_image_b64(bytes(image_bytes),
                                            services.cfg.chat.image_size)
-        if image_b64 is None or not await services.chat.add_image(user_id, image_b64):
+        await _attach_quoted_photo(update, context, services)
+        photo = update.message.photo[-1]
+        if image_b64 is None or not await services.chat.add_image(
+                user_id, image_b64, file_id=photo.file_id,
+                file_unique_id=photo.file_unique_id,
+                file_size=photo.file_size or len(image_bytes)):
             await update.effective_message.reply_text(
                 'Sorry, something went wrong with image processing.')
             return
@@ -580,8 +848,10 @@ async def process_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         if caption:
             status = StatusReporter(update)
             async with typing_action(context, update.effective_chat.id):
-                outcome = await services.chat.process_text(user_id, caption,
-                                                           on_status=status)
+                outcome = await services.chat.process_text(
+                    user_id, caption, on_status=status, scope=scope,
+                    history_id=history_id, group=group,
+                    reply_to=_reply_context(update), include_sources=False)
             await status.cleanup()
             await _reply_outcome(update, context, outcome)
         else:
@@ -614,6 +884,9 @@ async def imagine_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 @is_authorized
 async def downloader(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = get_services(context)
+    if _is_group_chat(update.effective_chat) and not await _group_message_allowed(
+            update, context, services):
+        return
     if services.files_rag is None:
         await update.effective_message.reply_text('Sorry, working with files is not enabled.')
         return
@@ -629,7 +902,7 @@ async def downloader(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 f'{services.cfg.files.max_file_size_mb} MB.')
             return
         data = bytes(await tg_file.download_as_bytearray())
-        await services.db.put_document(
+        blob_id = await services.db.put_document(
             str(user_id), filename, data,
             content_type=getattr(document, 'mime_type', None), source='upload')
         logger.info('File %s stored in MongoDB for user %s', filename, user_id)
@@ -652,6 +925,22 @@ async def downloader(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 return
             summary = await services.chat.summarize_text(text[:4096]) or ''
             await services.db.upsert_file(str(user_id), filename, summary, True)
+            blob_text = str(blob_id or '')
+            if blob_text.startswith('s3:'):
+                _bucket, _, _key = blob_text[3:].partition('/')
+                doc_location = {'storage': 'filebase', 'bucket': _bucket,
+                                'key': _key}
+            else:
+                doc_location = {'storage': 'mongodb', 'place': 'gridfs',
+                                'owner': str(user_id), 'filename': filename}
+            await _record_media(
+                services, user_id=user_id, file_type='document',
+                file_size=document.file_size or len(data),
+                file_id=document.file_id,
+                file_unique_id=document.file_unique_id,
+                filename=filename,
+                content_type=getattr(document, 'mime_type', '') or '',
+                location=doc_location)
         note = ''
         spec = await services.registry.spec_for_user(user_id)
         if not spec.tools:
@@ -755,32 +1044,307 @@ async def files_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await query.edit_message_text('Sorry, something went wrong while deleting files.')
 
 
-async def chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    '''Welcome/goodbye templates for group joins and leaves.'''
+# ---- natural-language teach + tool approvals ----
+
+_pending_teach: dict = {}
+
+
+def _actor_is_master(services, user_id) -> bool:
+    chat = getattr(services, 'chat', None)
+    helper = getattr(chat, '_is_master_user', None)
+    if callable(helper):
+        try:
+            return bool(helper(user_id))
+        except Exception:
+            return False
+    return False
+
+
+async def teach_button(update: Update,
+                       context: ContextTypes.DEFAULT_TYPE) -> None:
+    '''Confirm/cancel a lesson proposed from a teach-phrase message.'''
+    query = update.callback_query
+    await query.answer()
+    services = get_services(context)
+    actor = update.effective_user.id
+    action, _, token = (query.data or '').partition(':')
+    pending = _pending_teach.get(token)
+    if pending is None:
+        await query.edit_message_text('Ye teach request expire ho gayi. Dobara likho.')
+        return
+    if actor != pending.get('actor_id') and not _actor_is_master(services, actor):
+        await query.answer('Sirf aap ya master admin confirm kar sakte hain',
+                           show_alert=True)
+        return
+    _pending_teach.pop(token, None)
+    if action == 'teach_cancel':
+        await query.edit_message_text('❌ Lesson cancel kar diya — kuch save nahi hua.')
+        return
+    ok, msg = await services.persona.lesson_action(pending.get('lesson') or '')
+    await query.edit_message_text(
+        f'✅ Lesson saved: {msg}' if ok else f'⚠️ {msg}')
+
+
+async def tool_approval_button(update: Update,
+                               context: ContextTypes.DEFAULT_TYPE) -> None:
+    '''Approve/Deny a paused sensitive tool call, then execute it once.'''
+    from sirchatalot import approvals as approvals_mod
+    query = update.callback_query
+    await query.answer()
+    services = get_services(context)
+    actor = update.effective_user.id
+    action, _, token = (query.data or '').partition(':')
+    record = await approvals_mod.get(services.db, token)
+    if record is None:
+        await query.edit_message_text('❌ Approval request nahi mili ya expire ho gayi.')
+        return
+    if actor != record.get('actor_id') \
+            and not _actor_is_master(services, actor):
+        await query.answer('Sirf requested actor ya master approve kar sakta hai',
+                           show_alert=True)
+        return
+    if record.get('status') != 'pending':
+        await query.edit_message_text(
+            f"Ye request pehle hi {record.get('status')} hai — dobara execute nahi hoga.")
+        return
+    if action == 'tool_deny':
+        decided = await approvals_mod.decide(services.db, token, actor, False)
+        await query.edit_message_text(
+            '❌ Denied — kuch execute nahi hua.'
+            if decided and decided.get('status') == 'denied'
+            else '❌ Deny fail ho gaya (request pehle hi decided thi).')
+        return
+    decided = await approvals_mod.decide(services.db, token, actor, True)
+    if not decided or decided.get('status') != 'approved' \
+            or not decided.get('transitioned'):
+        await query.edit_message_text(
+            f"⚠️ Approve nahi ho paya (status: {(decided or {}).get('status')}).")
+        return
+    result = await approvals_mod.execute_approved(
+        services.db, record, bot=context.bot, groups=services.groups,
+        center=services.commands, chat=services.chat)
+    await query.edit_message_text(
+        '✅ Executed!\n' + approvals_mod.describe(record) + '\n\n'
+        + str(result.get('text') or '')[:900])
+    for image in result.get('images') or []:
+        try:
+            await query.message.reply_photo(photo=image)
+        except Exception:
+            logger.debug('Could not send approved-tool image', exc_info=True)
+
+
+async def _record_group_member(services, chat, user) -> None:
+    '''Remember a group member from ANY group event — content message,
+    join/add service message, or chat_member update — so the dashboard
+    member list and tag-all cover everyone the bot has seen in the
+    group, not only people who sent content through the moderation
+    gate. Bots are skipped (they are never tag targets).'''
+    if chat is None or user is None or getattr(user, 'is_bot', False):
+        return
+    uid = getattr(user, 'id', None)
+    if not uid:
+        return
+    groups = getattr(services, 'groups', None)
+    if groups is not None:
+        try:
+            await groups.add_member(chat.id, uid)
+        except Exception:
+            logger.debug('Could not record group member', exc_info=True)
+    db = getattr(services, 'db', None)
+    if db is not None:
+        full_name = ' '.join(
+            p for p in (getattr(user, 'first_name', '') or '',
+                        getattr(user, 'last_name', '') or '') if p)
+        try:
+            await db.set_user_identity(
+                uid, full_name, getattr(user, 'username', '') or '')
+        except Exception:
+            logger.debug('Could not record group member identity',
+                         exc_info=True)
+
+
+async def _send_group_join_welcome(chat, user, context, groups, services) -> None:
+    if welcome_mod.group_join_seen(chat.id, user.id):
+        logger.warning('group welcome: duplicate join suppressed for user=%s chat=%s',
+                       user.id, chat.id)
+        return
+    gdoc = None
+    db = getattr(services, 'db', None)
+    if db is not None:
+        try:
+            gdoc = await welcome_mod.get_group_welcome(db, chat.id)
+        except Exception:
+            logger.warning('group welcome: could not load config for chat=%s, falling back to legacy',
+                           chat.id, exc_info=True)
+    if gdoc is not None:
+        if not gdoc.get('enabled'):
+            logger.warning('group welcome: disabled for chat=%s user=%s, staying silent',
+                           chat.id, user.id)
+            welcome_mod.forget_group_join(chat.id, user.id)
+            return
+        member_count = None
+        try:
+            member_count = await context.bot.get_member_count(chat.id)
+        except Exception:
+            pass
+        bot_username = getattr(context.bot, 'username', '') or ''
+        button_url = (f'https://t.me/{bot_username}'
+                      f'?start=welcome_{abs(int(chat.id))}'
+                      if bot_username else None)
+        sent = await welcome_mod.send_welcome(
+            context.bot, chat.id,
+            {'text': gdoc.get('text') or '', 'media': gdoc.get('media')},
+            user=user, group_name=chat.title or '', member_count=member_count,
+            button_label=gdoc.get('button_label')
+            or welcome_mod.DEFAULT_GROUP_BUTTON,
+            button_url=button_url)
+        if sent:
+            logger.warning('group welcome: sent for user=%s (%s) in chat=%s (%s)',
+                           user.id, getattr(user, 'first_name', ''), chat.id,
+                           getattr(chat, 'title', ''))
+        else:
+            welcome_mod.forget_group_join(chat.id, user.id)
+            logger.warning('group welcome: SEND FAILED for user=%s in chat=%s (dedupe cleared for retry)',
+                           user.id, chat.id)
+        return
+    text = await groups.render_welcome(
+        chat.id, name=user.first_name or user.username or '',
+        bot_name=getattr(context.bot, 'username', '') or '', user_id=user.id)
+    if text:
+        try:
+            await context.bot.send_message(chat.id, text, parse_mode='HTML')
+            logger.warning('group welcome: legacy welcome sent for user=%s in chat=%s',
+                           user.id, chat.id)
+        except Exception:
+            welcome_mod.forget_group_join(chat.id, user.id)
+            logger.warning('group welcome: legacy SEND FAILED for user=%s in chat=%s',
+                           user.id, chat.id, exc_info=True)
+    else:
+        welcome_mod.forget_group_join(chat.id, user.id)
+
+
+async def group_new_members(update: Update,
+                            context: ContextTypes.DEFAULT_TYPE) -> None:
+    '''Fallback for Telegram's new-member service message update.'''
     chat = update.effective_chat
-    member = getattr(update, 'chat_member', None)
+    message = update.effective_message
+    if not _is_group_chat(chat) or message is None:
+        return
+    services = get_services(context)
+    groups = getattr(services, 'groups', None)
+    if groups is None:
+        logger.warning('group welcome: no groups service wired, cannot welcome in chat=%s', chat.id)
+        return
+    try:
+        await groups.ensure_group(chat.id, chat.title)
+    except Exception:
+        # A DB hiccup here must never swallow the welcome itself.
+        logger.warning('group welcome: ensure_group failed for chat=%s, welcoming anyway',
+                       chat.id, exc_info=True)
+    # The service message sender (the member who added people, or the
+    # joiner themselves via invite link) is a member too.
+    await _record_group_member(services, chat, getattr(message, 'from_user', None))
+    for user in getattr(message, 'new_chat_members', []) or []:
+        if not getattr(user, 'is_bot', False):
+            await _record_group_member(services, chat, user)
+            logger.warning('group welcome: new_chat_members service message user=%s (%s) chat=%s',
+                           user.id, getattr(user, 'first_name', ''), chat.id)
+            await _send_group_join_welcome(chat, user, context, groups, services)
+
+
+async def chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    '''Welcome/goodbye templates for group joins and leaves.
+
+    Handles both chat_member (other users) and my_chat_member (the bot's own
+    join/promotion/demotion) updates — the latter is what auto-registers a
+    group in the panel when the bot is added or made admin.
+    '''
+    chat = update.effective_chat
+    member = getattr(update, 'chat_member', None) \
+        or getattr(update, 'my_chat_member', None)
     if not _is_group_chat(chat) or member is None:
         return
     services = get_services(context)
     groups = getattr(services, 'groups', None)
     if groups is None:
         return
-    await groups.ensure_group(chat.id, chat.title)
     old = getattr(member.old_chat_member, 'status', '')
     new = getattr(member.new_chat_member, 'status', '')
-    joined = old in ('left', 'kicked') and new in ('member', 'administrator', 'creator')
+    user = member.new_chat_member.user
+    try:
+        bot_id = context.bot.id
+    except Exception:
+        bot_id = None
+    is_self = getattr(update, 'my_chat_member', None) is not None or (
+        bool(getattr(user, 'is_bot', False)) and bot_id is not None
+        and getattr(user, 'id', None) == bot_id)
+    if is_self:
+        # The bot's own membership changed. Joining/promotion (re)registers
+        # the group; leaving or being kicked marks it 'left' so it drops
+        # out of the connected-groups lists until the bot rejoins.
+        mark = getattr(groups, 'mark_membership', None)
+        if new in ('member', 'administrator', 'creator', 'restricted'):
+            if mark is not None:
+                await mark(chat.id, True, title=chat.title or '',
+                           member_status=new)
+            else:
+                await groups.ensure_group(chat.id, chat.title)
+        elif new in ('left', 'kicked'):
+            if mark is not None:
+                await mark(chat.id, False, title=chat.title or '',
+                           member_status=new)
+        return
+    try:
+        await groups.ensure_group(chat.id, chat.title)
+    except Exception:
+        # A DB hiccup here must never swallow the welcome itself.
+        logger.warning('group welcome: ensure_group failed for chat=%s, continuing anyway',
+                       chat.id, exc_info=True)
+    # A join is any transition into member/admin/creator from a status
+    # where the user was NOT in the group: left/kicked, or restricted
+    # with is_member=False (restricted + is_member=True was already in
+    # the group just muted, so unmuting must not re-welcome).
+    old_is_member = getattr(member.old_chat_member, 'is_member', None)
+    joined = (new in ('member', 'administrator', 'creator')
+              and old in ('left', 'kicked', 'restricted')
+              and old_is_member is not True)
     left = old in ('member', 'administrator', 'creator') and new in ('left', 'kicked')
+    logger.warning('chat_member: chat=%s (%s) user=%s old=%s new=%s joined=%s left=%s',
+                   chat.id, getattr(chat, 'title', ''), getattr(user, 'id', '?'),
+                   old, new, joined, left)
     if not joined and not left:
         return
-    user = member.new_chat_member.user
     if user.is_bot:
+        return
+    if joined:
+        await _record_group_member(services, chat, user)
+        await _send_group_join_welcome(chat, user, context, groups, services)
+        return
+    try:
+        await groups.remove_member(chat.id, user.id)
+    except Exception:
+        logger.debug('Could not remove departed group member', exc_info=True)
+    # A disabled per-group welcome doc means this group is silent —
+    # goodbye included (the legacy goodbye template only applies when
+    # the group has no welcome doc at all).
+    _gdoc = None
+    _db = getattr(services, 'db', None)
+    if _db is not None:
+        try:
+            _gdoc = await welcome_mod.get_group_welcome(_db, chat.id)
+        except Exception:
+            logger.debug('Could not load group welcome for goodbye gate',
+                         exc_info=True)
+    if _gdoc is not None and not _gdoc.get('enabled'):
+        logger.warning('group goodbye: disabled for chat=%s user=%s, staying silent',
+                       chat.id, user.id)
         return
     text = await groups.render_welcome(
         chat.id, name=user.first_name or user.username or '',
-        bot_name=context.bot.username or '', goodbye=left)
+        bot_name=context.bot.username or '', goodbye=True, user_id=user.id)
     if text:
         try:
-            await context.bot.send_message(chat.id, text)
+            await context.bot.send_message(chat.id, text, parse_mode='HTML')
         except Exception:
             logger.debug('Could not send a group welcome/goodbye message',
                          exc_info=True)

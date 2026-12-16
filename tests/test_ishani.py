@@ -1,6 +1,8 @@
 '''Persona, group, command-center and dashboard integration tests.'''
 
 import asyncio
+import json
+
 import pytest
 import pytest_asyncio
 from aiohttp.test_utils import TestClient, TestServer
@@ -226,6 +228,27 @@ async def test_group_settings_update_and_business(db):
     assert record['business']['name'] == 'Acme'
 
 
+async def test_global_defaults_inherit_to_existing_groups(db):
+    '''Unpinned keys follow global defaults; pinned keys stay group-specific.'''
+    groups = GroupStore(db)
+    await groups.ensure_group(-100, 'Demo')
+    assert (await groups.effective_settings(-100))['link_removal'] is True
+    await groups.save_global_settings(
+        {'link_removal': False, 'welcome_message': 'Global welcome'})
+    effective = await groups.effective_settings(-100)
+    assert effective['link_removal'] is False
+    assert effective['welcome_message'] == 'Global welcome'
+    # pin one key for this group only
+    await groups.update_settings(-100, {'welcome_message': 'Own welcome'})
+    record = await groups.get_group(-100)
+    assert record['settings'] == {'welcome_message': 'Own welcome'}
+    await groups.save_global_settings(
+        {'welcome_message': 'Global v2', 'link_removal': True})
+    effective = await groups.effective_settings(-100)
+    assert effective['welcome_message'] == 'Own welcome'
+    assert effective['link_removal'] is True
+
+
 async def test_group_moderation_links_abuse_fraud_threat():
     settings = dict(DEFAULT_GROUP_SETTINGS, links_allowed=False)
     link = GroupStore.moderate('visit https://spam.example now', settings)
@@ -238,6 +261,13 @@ async def test_group_moderation_links_abuse_fraud_threat():
     assert any(a['reason'] == 'threat' for a in threat)
     # admins are exempt
     assert GroupStore.moderate('you are a chutiya', settings, is_admin=True) == []
+    # media with no text at all: bot removal still applies, others pass
+    assert GroupStore.moderate('', settings, sender_is_bot=True) == [
+        {'action': 'delete', 'reason': 'bot message'}]
+    assert GroupStore.moderate('', settings) == []
+    # a media caption is moderated exactly like message text
+    caption = GroupStore.moderate('you are a chutiya', settings)
+    assert any(a['reason'] == 'abuse' for a in caption)
 
 
 async def test_group_reply_gating_modes():
@@ -256,6 +286,24 @@ async def test_group_reply_gating_modes():
     assert not GroupStore.should_reply('https://x.com', every, behaviour=behaviour)
     muted = dict(every, bot_muted=True)
     assert not GroupStore.should_reply('hello', muted, behaviour=behaviour)
+    # Other bots: replied to by default, ignored only when the toggle is on
+    assert not GroupStore.should_reply('hello', every, mentioned=True,
+                                       is_bot=True, behaviour=behaviour)
+    assert GroupStore.should_reply('hello', every, mentioned=True,
+                                   is_bot=True, behaviour={})
+    assert GroupStore.should_reply('hello', every, mentioned=True, is_bot=True,
+                                   behaviour={'ignore_bots': False})
+
+
+async def test_ignore_bots_prompt_rule_only_when_enabled(db):
+    '''Ignore-bots rule is silent (never leaked) and off by default.'''
+    store = PersonaStore(db)
+    prompt = await store.prompt_block()
+    assert 'messages from other bots' not in prompt  # default: reply to bots
+    await store.save_behaviour({'ignore_bots': True})
+    prompt = await store.prompt_block()
+    assert 'Silently ignore messages from other bots' in prompt
+    assert 'Do not respond to messages from bots.' not in prompt
 
 
 async def test_group_welcome_rendering(db):
@@ -264,6 +312,15 @@ async def test_group_welcome_rendering(db):
     await groups.set_setting(-1, 'welcome_message', 'Hi {name}, welcome to {group}')
     text = await groups.render_welcome(-1, name='Asha')
     assert text == 'Hi Asha, welcome to Team'
+    # Link form: with user_id the name becomes a clickable mention and
+    # the rest of the template is HTML-escaped.
+    linked = await groups.render_welcome(-1, name='Asha', user_id=4242)
+    assert linked == 'Hi <a href="tg://user?id=4242">Asha</a>, welcome to Team'
+    await groups.set_setting(-1, 'goodbye_message', 'Goodbye {name} & <bye>!')
+    bye = await groups.render_welcome(
+        -1, name='Asha <B>', goodbye=True, user_id=4242)
+    assert bye == ('Goodbye <a href="tg://user?id=4242">Asha &lt;B&gt;</a>'
+                   ' &amp; &lt;bye&gt;!')
 
 
 # ---- scoped history ----
@@ -404,8 +461,8 @@ async def test_registergroup_and_mygroups(db):
 async def test_help_respects_role_and_enablement(db):
     center, *_ = make_center(db)
     user_help = await center.execute('help', ctx(42))
-    assert '/start' in user_help.text
-    assert '/stop' not in user_help.text
+    # Regular users are sent no command list at all (admins only)
+    assert user_help.text == ''
     master_help = await center.execute('help', ctx(999))
     assert '/stop' in master_help.text
     await center.update_settings('websearch', {'enabled': False})
@@ -433,7 +490,7 @@ class FakeApplication:
                 self.menus = []
                 self.moderation_calls = []
 
-            async def set_my_commands(self, commands):
+            async def set_my_commands(self, commands, scope=None, **kwargs):
                 self.menus.append(list(commands))
                 return True
 
@@ -485,8 +542,50 @@ async def api(db):
     application.bot_data['services'] = services
     async with TestClient(TestServer(server._app())) as http:
         http.menu_calls = application.bot.menus
+        http.fake_bot = application.bot
         http.moderation_calls = application.bot.moderation_calls
         yield http
+
+
+async def test_chat_upload_accepts_photo_over_1mb(api):
+    '''Real photos (> aiohttp's default 1 MB body limit) attach successfully.'''
+    import base64
+    import io
+    import os
+
+    from PIL import Image
+
+    raw = Image.frombytes('RGB', (1400, 1400), os.urandom(1400 * 1400 * 3))
+    buf = io.BytesIO()
+    raw.save(buf, format='JPEG', quality=95)
+    jpeg = buf.getvalue()
+    assert len(jpeg) > 1024 * 1024
+    response = await api.post('/api/chat/upload', json={
+        'filename': 'photo.jpg', 'content_type': 'image/jpeg',
+        'data': 'data:image/jpeg;base64,' + base64.b64encode(jpeg).decode()})
+    assert response.status == 200
+    data = await response.json()
+    assert data['ok'] is True and data['kind'] == 'image' and data['attached'] is True
+    # The stored photo is exposed to the chat UI as a renderable image
+    history = await (await api.get('/api/chat')).json()
+    image_msgs = [m for m in history['messages'] if m.get('images')]
+    assert image_msgs, 'uploaded image missing from chat history payload'
+    assert image_msgs[-1]['images'][0].startswith('data:image/jpeg;base64,')
+
+
+def test_message_images_only_data_urls():
+    '''Only inline data:image URLs are passed to the dashboard chat UI.'''
+    from sirchatalot.dashboard import _message_images
+    msg = {'content': [
+        {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,AAA'}},
+        {'type': 'image_url', 'image_url': {'url': 'https://evil.example/x.png'}},
+        {'type': 'text', 'text': 'hi'}]}
+    assert _message_images({'content': [
+        {'type': 'image_url', 'image_url': {'url': 's3://bkt/chat/1.jpg'}}]}) == [
+        '/api/storage/object?bucket=bkt&key=chat/1.jpg']
+    assert _message_images(msg) == ['data:image/jpeg;base64,AAA']
+    assert _message_images({'content': 'plain text'}) == []
+    assert _message_images({}) == []
 
 
 async def test_dashboard_persona_roundtrip(api):
@@ -618,6 +717,52 @@ async def test_user_memory_endpoints(api):
 # ---- broadcasts / scheduled messages ----
 
 
+def test_dedicated_telegram_and_behaviour_pages():
+    '''Legacy Telegram/Behaviour pages redirect into unified dashboard sections.'''
+    with open('web/telegram.html', 'r', encoding='utf-8') as f:
+        telegram = f.read()
+    for marker in ('/dashboard.html#studio', 'location.replace',
+                   'Legacy Telegram Control Center'):
+        assert marker in telegram, marker
+    with open('web/behaviour.html', 'r', encoding='utf-8') as f:
+        behaviour = f.read()
+    for marker in ('/dashboard.html#behaviour', 'location.replace'):
+        assert marker in behaviour, marker
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
+        dashboard = f.read()
+    # One page now carries the old Telegram and Behaviour controls.
+    for marker in ('data-nav="studio"', 'data-nav="audience"',
+                   'data-nav="behaviour"', 'id="promptConfigInput"',
+                   'data-act="prompt-example"', 'id="bcPicks"',
+                   'data-act="group-member"',
+                   'data-act="group-message"', '/api/telegram/ai-plan',
+                   '/api/telegram/ai-apply', '/api/broadcasts/upload'):
+        assert marker in dashboard, marker
+    # the redundant first-DM control is gone from every surface
+    assert 'id="pcWelcome"' not in behaviour
+    assert 'id="pcWelcome"' not in dashboard
+
+
+def test_knowledge_base_ui_in_unified_dashboard():
+    '''RAG/knowledge management is present in the unified dashboard.'''
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
+        html = f.read()
+    for marker in ('data-nav="knowledge"', "rag:'knowledge'",
+                   'id="ragFile"', 'id="ragText"', 'id="ragTextName"',
+                   'id="ragQuery"', 'id="ragDocs"', 'id="ragFilter"',
+                   'id="ragHits"', 'id="ragChunk"', 'id="ragTopK"',
+                   'data-act="rag-save-text"', 'data-act="rag-example"',
+                   'data-act="rag-search"', 'data-act="rag-reindex"',
+                   'data-act="rag-del"', 'data-act="rag-edit"',
+                   'data-act="rag-config"', '/api/rag/upload',
+                   '/api/rag/search', '/api/rag/reindex', '/api/rag/config'):
+        assert marker in html, marker
+    # dashboard knowledge is indexed for everyone, not just the admin chat
+    assert "owner:'common'" in html
+    assert 'Shared with all users' in html
+    assert 'RAG_TEXT_EXAMPLE' in html
+
+
 async def test_broadcast_scope_and_log(api):
     await api.post('/api/groups', json={'chat_id': '-100', 'title': 'A'})
     await api.post('/api/groups', json={'chat_id': '-200', 'title': 'B'})
@@ -635,6 +780,50 @@ async def test_broadcast_scope_and_log(api):
     assert denied.status == 400
     log = await (await api.get('/api/broadcasts')).json()
     assert any(h['sent'] == 1 for h in log['history'])
+
+
+async def test_broadcast_upload_stages_media_for_send(api, db):
+    '''Local media is staged by token and consumed by the next broadcast.'''
+    import base64
+    png = base64.b64encode(b'\x89PNG\r\n\x1a\n' + b'0' * 48).decode()
+    up = await (await api.post('/api/broadcasts/upload', json={
+        'filename': 'promo.png', 'content_type': 'image/png',
+        'data': 'data:image/png;base64,' + png})).json()
+    assert up['ok'] is True and up['kind'] == 'photo'
+    assert up['size'] == 56 and up['media_token']
+    # bad base64 is rejected before anything is staged
+    bad = await api.post('/api/broadcasts/upload', json={
+        'filename': 'x.png', 'data': 'not base64 !!'})
+    assert bad.status == 400
+
+    await api.post('/api/groups', json={'chat_id': '-700', 'title': 'Media'})
+    sent = await (await api.post('/api/broadcasts', json={
+        'actor_id': 999, 'kind': 'photo', 'text': 'Promo',
+        'media_token': up['media_token'], 'group_ids': ['-700']})).json()
+    assert sent['ok'] is True and sent['sent'] == 1
+
+
+async def test_broadcast_all_users_union_and_audience(api, db):
+    # Only DM-able users are broadcast targets: a private history or a
+    # private-seen stamp counts; stats-only / group-only traces do not
+    # (Telegram cannot deliver a DM until the user opens one).
+    await db.add_stats(777001, messages_sent=1)
+    await db.save_history(777002, [{'role': 'user', 'content': 'hi there'}])
+    await db.set_user_identity(777003, 'Third', 'third', private=True)
+    sent = await (await api.post('/api/broadcasts', json={
+        'actor_id': 999, 'kind': 'text', 'text': 'Hello everyone',
+        'all_users': True, 'audience': 'users'})).json()
+    assert sent['ok'] is True and sent['sent'] == 2 and sent['failed'] == 0
+    sent_chats = {kw['chat_id'] for kind, kw in api.moderation_calls
+                  if kind == 'send_message'}
+    assert sent_chats == {777002, 777003}
+    # groups-only audience with no groups registered sends to nobody
+    before = len(api.moderation_calls)
+    denied = await api.post('/api/broadcasts', json={
+        'actor_id': 999, 'kind': 'text', 'text': 'Groups only',
+        'audience': 'groups'})
+    assert denied.status == 400
+    assert len(api.moderation_calls) == before
 
 
 async def test_schedule_crud_and_delivery(api, db):
@@ -721,6 +910,14 @@ async def test_group_member_and_message_actions(api):
     assert kind == 'restrict_chat_member'
     assert kwargs['permissions'].can_send_messages is False
     assert 'until_date' in kwargs
+
+    # explicit 0 minutes means indefinite: no until_date at all
+    indef = await (await api.post(base, json={'action': 'mute', 'minutes': 0})).json()
+    assert indef['ok'] is True
+    kind, kwargs = api.moderation_calls[-1]
+    assert kind == 'restrict_chat_member' and 'until_date' not in kwargs
+    negative = await api.post(base, json={'action': 'mute', 'minutes': -5})
+    assert negative.status == 400
 
     kicked = await (await api.post(base, json={'action': 'kick'})).json()
     assert kicked['ok'] is True
@@ -812,6 +1009,53 @@ async def test_schedule_one_time_media_notify_and_autodelete(api, db):
     assert bot.deleted == [{'chat_id': -100, 'message_id': 55}]
 
 
+async def test_schedule_timezone_grace_and_entry_isolation(api, db):
+    from datetime import datetime, timezone
+    await api.post('/api/groups', json={'chat_id': '-100', 'title': 'A'})
+    await api.post('/api/groups', json={'chat_id': '-200', 'title': 'B'})
+    bad_tz = await api.post('/api/schedule', json={
+        'hour': 9, 'minute': 30, 'text': 'Bad zone', 'timezone': 'Mars/Olympus'})
+    assert bad_tz.status == 400
+    saved = await (await api.post('/api/schedule', json={
+        'hour': 9, 'minute': 30, 'text': 'TZ post', 'timezone': 'Asia/Kolkata',
+        'group_ids': ['-100'], 'verified_only': False})).json()
+    assert saved['schedule']['timezone'] == 'Asia/Kolkata'
+    # a broken entry (photo kind, bot has no send_photo) must not stop others
+    await db.save_scheduled({'id': 'broken1', 'hour': 9, 'minute': 30,
+                             'text': 'Broken', 'kind': 'photo', 'media': 'x',
+                             'group_ids': ['-200'], 'timezone': 'Asia/Kolkata',
+                             'enabled': True})
+    await db.save_scheduled({'id': 'good2', 'hour': 9, 'minute': 30,
+                             'text': 'After broken', 'group_ids': ['-200'],
+                             'timezone': 'Asia/Kolkata',
+                             'enabled': True})
+
+    from sirchatalot.broadcasts import ScheduleService
+    from sirchatalot.groups import GroupStore
+
+    class Bot:
+        def __init__(self):
+            self.sent = []
+
+        async def send_message(self, **kwargs):
+            self.sent.append(kwargs)
+            return type('M', (), {'message_id': 1})()
+
+    bot = Bot()
+    service = ScheduleService(db, GroupStore(db), bot)
+    # 09:35 IST == 04:05 UTC: inside the 15-minute catch-up grace window
+    await service.tick(datetime(2026, 11, 26, 4, 5, tzinfo=timezone.utc))
+    texts = [m.get('text') for m in bot.sent]
+    assert 'TZ post' in texts and 'After broken' in texts
+    # dedupe: same window again sends nothing twice
+    await service.tick(datetime(2026, 11, 26, 4, 6, tzinfo=timezone.utc))
+    assert len(bot.sent) == 2
+    # outside grace (16 minutes late for a daily entry) nothing fires
+    await db.set_meta('bot_paused', '0')
+    await service.tick(datetime(2026, 11, 27, 4, 16, tzinfo=timezone.utc))
+    assert len(bot.sent) == 2
+
+
 class _FakeLearningEngine:
     def __init__(self, outputs):
         self.outputs = list(outputs)
@@ -827,13 +1071,15 @@ async def test_auto_learning_extracts_and_dedupes(db):
     persona = PersonaStore(db)
     await persona.save_learning({'lessons': [{'text': 'Always answer briefly'}]})
     engine = _FakeLearningEngine(
-        ['["User prefers Bengali replies", "User prefers Bengali replies always"]'])
+        ['["User prefers Bengali replies", "User prefers Bengali replies always", '
+         '"User lives in Pune, email rahul@example.com or call 9812345678"]'])
     service = LearningService(persona, engine)
     service.collect(7, 'Please reply in Bengali only, English is hard for me',
                     'Thik hai, ekhon theke Banglay kotha bolbo', 'group:-100')
+    # private turns are never queued: lessons are shared with every chat
     service.collect(7, 'I also want very short answers please',
                     'Obosshoi, chhoto kore bolbo', None)
-    assert service.pending == 2
+    assert service.pending == 1
     assert await service.run_once() == 1
     learning = await persona.get_learning()
     assert [x['text'] for x in learning['lessons']] == [
@@ -843,9 +1089,9 @@ async def test_auto_learning_extracts_and_dedupes(db):
     history = [doc async for doc in db.collection('learning_history').find({})]
     assert len(history) == 1
     assert history[0]['learned'] == ['User prefers Bengali replies']
-    assert history[0]['count'] == 1 and history[0]['turns'] == 2
+    assert history[0]['count'] == 1 and history[0]['turns'] == 1
     # the same learning is not added twice on the next pass
-    service.collect(7, 'Please reply in Bengali only please', 'ok', 'private')
+    service.collect(7, 'Please reply in Bengali only please', 'ok', 'group:-100')
     engine.outputs.append('["User prefers Bengali replies"]')
     assert await service.run_once() == 0
 
@@ -874,7 +1120,7 @@ async def test_auto_learning_consolidates_when_list_grows(db):
         '["Be brief", "Be friendly"]'])
     service = LearningService(persona, engine)
     service.collect(1, 'Remember that winters are very cold here',
-                    'Noted, winters are cold there', 'private')
+                    'Noted, winters are cold there', 'group:-5')
     assert await service.run_once() == 1
     learning = await persona.get_learning()
     assert [x['text'] for x in learning['lessons']] == ['Be brief', 'Be friendly']
@@ -893,6 +1139,97 @@ async def test_chat_turns_feed_auto_learning(db):
     assert outcome.text == 'Reply in Bengali from now on'
     assert collected and collected[0][1].startswith('Please always reply')
     assert collected[0][2] == 'Reply in Bengali from now on'
+
+
+async def test_training_capture_group_only_privacy_and_dedupe(db):
+    from sirchatalot.learning_loop import LearningService
+    persona = PersonaStore(db)
+    service = LearningService(persona, _FakeLearningEngine([]))
+    # private chats are never captured
+    assert await service.capture_turn(
+        1, 'hello there friend', 'hi reply text here', 'private') is None
+    # private information is never captured, even from groups
+    assert await service.capture_turn(
+        7, 'My email is rahul@example.com, write to me',
+        'Sure, will do that', 'group:-100') is None
+    example_id = await service.capture_turn(
+        7, 'Where is the workshop located?',
+        'Our workshop is near Station Road.', 'group:-100')
+    assert example_id
+    # identical turn dedupes to the same example
+    again = await service.capture_turn(
+        7, 'Where is the workshop located?',
+        'Our workshop is near Station Road.', 'group:-100')
+    assert again == example_id
+    docs = [doc async for doc in db.collection('training_examples').find({})]
+    assert len(docs) == 1 and docs[0]['status'] == 'pending'
+    # auto-capture off: nothing new is stored
+    await db.set_meta('training_auto_capture', '0')
+    assert await service.capture_turn(
+        7, 'Another different question here?',
+        'Another different answer here.', 'group:-100') is None
+    assert await db.collection('training_examples').count_documents({}) == 1
+
+
+async def test_prompt_block_includes_only_approved_training_examples(db):
+    from datetime import datetime, timezone
+    persona = PersonaStore(db)
+    col = db.collection('training_examples')
+    await col.insert_one({
+        'id': 'train_a', 'user_id': 0, 'user_text': 'How do I reset it?',
+        'model_reply': 'Go to Settings then Security.',
+        'source': 'manual', 'status': 'approved',
+        'created_at': datetime.now(timezone.utc)})
+    await col.insert_one({
+        'id': 'train_p', 'user_id': 0, 'user_text': 'Pending question here?',
+        'model_reply': 'PENDINGREPLYXYZ',
+        'source': 'manual', 'status': 'pending',
+        'created_at': datetime.now(timezone.utc)})
+    block = await persona.prompt_block(scope='private')
+    assert 'Go to Settings then Security.' in block
+    assert 'PENDINGREPLYXYZ' not in block
+
+
+async def test_chat_turns_feed_training_capture(db):
+    from tests.test_agent import text_result
+    collected = []
+
+    async def collector(*args):
+        collected.append(args)
+
+    manager, _ = make_manager(
+        db, [text_result('Our workshop is near Station Road.')],
+        persona=PersonaStore(db), training_collector=collector)
+    outcome = await manager.process_text(
+        3, 'Where is the workshop located?', scope='group:-5')
+    assert outcome.text == 'Our workshop is near Station Road.'
+    assert collected and collected[0][3] == 'group:-5'
+
+
+async def test_schedule_ai_generated_text(api, db):
+    await api.post('/api/groups', json={'chat_id': '-100', 'title': 'A'})
+    await db.save_scheduled({
+        'id': 'ai1', 'hour': 9, 'minute': 30, 'text': 'static fallback',
+        'ai_prompt': 'Good morning motivation', 'group_ids': ['-100'],
+        'verified_only': False, 'enabled': True})
+
+    from sirchatalot.broadcasts import ScheduleService
+    from sirchatalot.groups import GroupStore
+
+    class Bot:
+        def __init__(self):
+            self.sent = []
+
+        async def send_message(self, **kwargs):
+            self.sent.append(kwargs)
+            return type('M', (), {'message_id': 1})()
+
+    bot = Bot()
+    service = ScheduleService(db, GroupStore(db), bot,
+                              engine=_FakeLearningEngine(['AI morning message!']))
+    from datetime import datetime
+    await service.tick(datetime(2026, 11, 26, 9, 30))
+    assert [m.get('text') for m in bot.sent] == ['AI morning message!']
 
 
 async def test_join_link_placeholder_and_inline_moderated_link(db):
@@ -975,7 +1312,8 @@ async def test_telegram_adapter_help_and_confirmation(db):
 
     update = FakeUpdate('/help', 42)
     await handlers.run_ishani_command(update, FakeContext(services))
-    assert any('/start' in r for r in update.message.replies)
+    # Regular users are sent nothing for /help (admins only)
+    assert not any('/start' in r for r in update.message.replies)
 
     denied = FakeUpdate('/stop confirm', 42)
     await handlers.run_ishani_command(denied, FakeContext(services))
@@ -1158,21 +1496,2995 @@ def test_telegram_command_menu_only_three_commands():
     assert len(commands) == 3
 
 
+async def test_profile_decode_saves_description_and_prompt_uses_it(api, db, monkeypatch):
+    '''DECODE PIC / SAVE stores the decoded profile and prompts with it.'''
+    import base64
+    import io
+
+    from PIL import Image
+
+    from sirchatalot.chat_manager import ChatManager
+    description = 'A scenic sunset over hills with a glowing sun.'
+
+    async def fake_describe(self, user_id, image_b64):
+        assert image_b64
+        return description
+
+    monkeypatch.setattr(ChatManager, 'describe_profile_image', fake_describe)
+    buf = io.BytesIO()
+    Image.new('RGB', (32, 32), 'red').save(buf, format='PNG')
+    data = 'data:image/png;base64,' + base64.b64encode(buf.getvalue()).decode()
+    response = await api.post('/api/persona/profile-decode', json={'image': data})
+    assert response.status == 200
+    payload = await response.json()
+    assert payload['profile_description'] == description
+    assert payload['profile_image'].startswith('data:image/jpeg;base64,')
+    persona = await (await api.get('/api/persona')).json()
+    assert persona['persona']['profile_description'] == description
+    assert persona['persona']['profile_image'].startswith('data:image/jpeg;base64,')
+    prompt = await PersonaStore(db).prompt_block()
+    assert 'Your profile photo' in prompt
+    assert description in prompt
+    assert 'ye mai hi hu' in prompt
+    # Confirmation without an unsolicited feature list
+    assert 'never repeat or paraphrase it unless' in prompt
+    assert 'without listing appearance, clothing or background details' in prompt
+
+
+def test_profile_upload_ui_has_decode_button_no_explanation():
+    '''Behaviour app: upload + Decode pic/save button, no explanation field.'''
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
+        html = f.read()
+    assert 'id="profilePhoto" type="file" accept="image/*"' in html
+    assert 'data-act="profile-decode"' in html
+    assert '/api/persona/profile-decode' in html
+    assert 'profileNote' not in html and 'profileExplanation' not in html
+    assert 'id="profile_note"' not in html
+
+
+async def test_media_index_records_mongo_and_filebase_locations(db):
+    '''Media index: Telegram ids stored, Mongo/Filebase copies merged.'''
+    entry = await db.record_media(
+        user_id=42, file_type='video', file_size=12345678,
+        file_id='telegram_file_id', file_unique_id='unique_file_id',
+        location={'storage': 'mongodb', 'place': 'chat_history'})
+    assert entry['file_id'] == 'telegram_file_id'
+    assert entry['file_unique_id'] == 'unique_file_id'
+    assert entry['file_type'] == 'video'
+    assert entry['file_size'] == 12345678
+    assert entry['user_id'] == 42
+    assert [loc['storage'] for loc in entry['locations']] == ['mongodb']
+    merged = await db.record_media(
+        user_id=42, file_type='video', file_size=12345678,
+        file_id='telegram_file_id', file_unique_id='unique_file_id',
+        location={'storage': 'filebase', 'bucket': 'media-bucket',
+                  'key': 'chat/clip.mp4'})
+    assert {loc['storage'] for loc in merged['locations']} == {'mongodb', 'filebase'}
+    mine = await db.list_media(user_id=42)
+    assert [m['file_unique_id'] for m in mine] == ['unique_file_id']
+    assert await db.list_media(user_id=999) == []
+
+
+async def test_s3_storage_roundtrip_against_stub():
+    '''Generic S3 client: signed put/get/delete + bucket create/head/list.'''
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    from sirchatalot.storage import S3Storage
+
+    objects = {}
+    buckets = set()
+    seen_auth = []
+
+    async def list_buckets(request):
+        seen_auth.append(request.headers.get('Authorization', ''))
+        body = ('<?xml version="1.0" encoding="UTF-8"?>'
+                '<ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                '<Owner><ID>owner</ID></Owner><Buckets>'
+                + ''.join(f'<Bucket><Name>{b}</Name></Bucket>' for b in sorted(buckets))
+                + '</Buckets></ListAllMyBucketsResult>')
+        return web.Response(text=body, content_type='application/xml')
+
+    async def create_bucket(request):
+        buckets.add(request.match_info['bucket'])
+        return web.Response(status=200)
+
+    async def head_bucket(request):
+        bucket = request.match_info['bucket']
+        return web.Response(status=200 if bucket in buckets else 404)
+
+    async def put_object(request):
+        seen_auth.append(request.headers.get('Authorization', ''))
+        objects[(request.match_info['bucket'], request.match_info['key'])] = await request.read()
+        return web.Response(status=200)
+
+    async def get_object(request):
+        data = objects.get((request.match_info['bucket'], request.match_info['key']))
+        return web.Response(body=data) if data is not None else web.Response(status=404)
+
+    async def delete_object(request):
+        objects.pop((request.match_info['bucket'], request.match_info['key']), None)
+        return web.Response(status=204)
+
+    app = web.Application()
+    app.router.add_get('/', list_buckets)
+    app.router.add_put('/{bucket}', create_bucket)
+    app.router.add_head('/{bucket}', head_bucket)
+    app.router.add_put('/{bucket}/{key:.*}', put_object)
+    app.router.add_get('/{bucket}/{key:.*}', get_object)
+    app.router.add_delete('/{bucket}/{key:.*}', delete_object)
+
+    async with TestServer(app) as server:
+        endpoint = f'http://127.0.0.1:{server.port}'
+        client = S3Storage(endpoint, 'AKIDEXAMPLE', 'secretkey',
+                           region='auto', bucket='media-bucket')
+        result = await client.test_connection()
+        assert result['ok'] is True and result['created_bucket'] is True
+        assert result['buckets'] == []
+        await client.put_object('a/b.jpg', b'jpeg-bytes', 'image/jpeg')
+        assert await client.get_object('a/b.jpg') == b'jpeg-bytes'
+        assert await client.list_buckets() == ['media-bucket']
+        await client.delete_object('a/b.jpg')
+        assert all(auth.startswith('AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/')
+                   for auth in seen_auth)
+
+
+async def test_storage_api_masks_secret(api, db):
+    '''Saved S3 secret is encrypted at rest and never returned by the API.'''
+    from sirchatalot.dashboard import load_overrides
+    body = {'endpoint': 'https://s3.filebase.io', 'region': 'auto',
+            'bucket': 'media-bucket', 'access_key_id': 'AKIDEXAMPLE',
+            'secret_access_key': 'topsecretvalue'}
+    response = await api.post('/api/storage', json=body)
+    assert response.status == 200
+    saved_text = await (await api.get('/api/storage')).text()
+    assert 'topsecretvalue' not in saved_text
+    data = await (await api.get('/api/storage')).json()
+    assert data['storage']['configured'] is True
+    assert data['storage']['secret_access_key_set'] is True
+    assert data['storage']['bucket'] == 'media-bucket'
+    overrides = await load_overrides(db)
+    assert overrides['media_storage']['secret_access_key'] != 'topsecretvalue'
+
+
+def _stub_s3_app():
+    from aiohttp import web
+
+    objects = {}
+    buckets = set()
+
+    async def list_buckets(request):
+        body = ('<?xml version="1.0"?><ListAllMyBucketsResult>'
+                '<Buckets>' + ''.join(
+                    f'<Bucket><Name>{b}</Name></Bucket>' for b in sorted(buckets))
+                + '</Buckets></ListAllMyBucketsResult>')
+        return web.Response(text=body, content_type='application/xml')
+
+    async def create_bucket(request):
+        buckets.add(request.match_info['bucket'])
+        return web.Response(status=200)
+
+    async def head_bucket(request):
+        return web.Response(
+            status=200 if request.match_info['bucket'] in buckets else 404)
+
+    async def put_object(request):
+        objects[(request.match_info['bucket'], request.match_info['key'])] = await request.read()
+        return web.Response(status=200)
+
+    async def get_object(request):
+        data = objects.get((request.match_info['bucket'], request.match_info['key']))
+        return web.Response(body=data) if data is not None else web.Response(status=404)
+
+    async def delete_object(request):
+        objects.pop((request.match_info['bucket'], request.match_info['key']), None)
+        return web.Response(status=204)
+
+    app = web.Application()
+    app.router.add_get('/', list_buckets)
+    app.router.add_put('/{bucket}', create_bucket)
+    app.router.add_head('/{bucket}', head_bucket)
+    app.router.add_put('/{bucket}/{key:.*}', put_object)
+    app.router.add_get('/{bucket}/{key:.*}', get_object)
+    app.router.add_delete('/{bucket}/{key:.*}', delete_object)
+    return app, objects, buckets
+
+
+async def test_document_goes_to_s3_when_configured(db, monkeypatch):
+    '''put_document prefers Filebase/S3; Mongo only keeps the registry.'''
+    from aiohttp.test_utils import TestServer
+
+    from sirchatalot.storage import S3Storage
+    app, objects, buckets = _stub_s3_app()
+    async with TestServer(app) as server:
+        endpoint = f'http://127.0.0.1:{server.port}'
+        client = S3Storage(endpoint, 'AKID', 'secret', bucket='media-bucket')
+        buckets.add('media-bucket')
+
+        async def fake_load_client(_db):
+            return client
+
+        monkeypatch.setattr('sirchatalot.storage.load_client', fake_load_client)
+        blob = await db.put_document('42', 'note.txt', b'hello storage',
+                                     content_type='text/plain')
+        assert str(blob).startswith('s3:media-bucket/documents/42/note.txt')
+        assert objects[('media-bucket', 'documents/42/note.txt')] == b'hello storage'
+        assert await db.get_document('42', 'note.txt') == b'hello storage'
+        assert await db.delete_document('42', 'note.txt') is True
+        assert ('media-bucket', 'documents/42/note.txt') not in objects
+
+
+async def test_chat_image_stored_as_s3_ref_and_expanded(db, monkeypatch):
+    '''Chat photos live in Filebase; history keeps s3:// refs, model gets data.'''
+    import base64
+    import io
+
+    from aiohttp.test_utils import TestServer
+    from PIL import Image
+
+    from sirchatalot.storage import S3Storage
+    app, objects, buckets = _stub_s3_app()
+    buckets.add('media-bucket')
+    buf = io.BytesIO()
+    Image.new('RGB', (16, 16), 'red').save(buf, format='JPEG')
+    jpeg_b64 = base64.b64encode(buf.getvalue()).decode()
+    async with TestServer(app) as server:
+        endpoint = f'http://127.0.0.1:{server.port}'
+        client = S3Storage(endpoint, 'AKID', 'secret', bucket='media-bucket')
+
+        async def fake_load_client(_db):
+            return client
+
+        monkeypatch.setattr('sirchatalot.storage.load_client', fake_load_client)
+        manager, _registry = make_manager(db, [], cfg=make_config())
+        assert await manager.add_image(42, jpeg_b64, file_id='tgfile',
+                                       file_unique_id='tguniq', file_size=999)
+        history = await db.get_history(42)
+        urls = [p['image_url']['url'] for m in history
+                if isinstance(m.get('content'), list)
+                for p in m['content']
+                if isinstance(p, dict) and p.get('type') == 'image_url']
+        assert urls and urls[-1].startswith('s3://media-bucket/chat/42/')
+        assert 'data:image' not in urls[-1]  # bytes are not in Mongo history
+        recorded = await db.list_media(user_id=42)
+        assert recorded and recorded[0]['file_unique_id'] == 'tguniq'
+        assert recorded[0]['locations'][0]['storage'] == 'filebase'
+        expanded, ref_map = await manager._expand_media_refs(history)
+        expanded_urls = [p['image_url']['url'] for m in expanded
+                         if isinstance(m.get('content'), list)
+                         for p in m['content']
+                         if isinstance(p, dict) and p.get('type') == 'image_url']
+        assert expanded_urls[-1].startswith('data:image/jpeg;base64,')
+        manager._restore_media_refs(expanded, ref_map)
+        restored_urls = [p['image_url']['url'] for m in expanded
+                         if isinstance(m.get('content'), list)
+                         for p in m['content']
+                         if isinstance(p, dict) and p.get('type') == 'image_url']
+        assert restored_urls[-1].startswith('s3://media-bucket/chat/42/')
+
+
+async def test_storage_object_proxy_streams_from_bucket(api, monkeypatch):
+    '''GET /api/storage/object streams bytes from the configured bucket.'''
+    from aiohttp.test_utils import TestServer
+
+    from sirchatalot.storage import S3Storage
+    app, _objects, buckets = _stub_s3_app()
+    buckets.add('media-bucket')
+    async with TestServer(app) as server:
+        client = S3Storage(f'http://127.0.0.1:{server.port}', 'AKID', 'secret',
+                           bucket='media-bucket')
+        await client.put_object('docs/hello.txt', b'hello storage', 'text/plain')
+
+        async def fake_client(self, body=None):
+            return client
+
+        monkeypatch.setattr(DashboardServer, '_media_storage_client', fake_client)
+        response = await api.get(
+            '/api/storage/object?bucket=media-bucket&key=docs/hello.txt')
+        assert response.status == 200
+        assert await response.text() == 'hello storage'
+        missing = await api.get(
+            '/api/storage/object?bucket=media-bucket&key=nope.txt')
+        assert missing.status == 404
+
+
+def test_telegram_reply_context_extraction():
+    '''Telegram replies carry role, quoted text and the quoted date.'''
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from sirchatalot.tg.handlers import _reply_context
+    quoted = SimpleNamespace(
+        text='purani baat', caption=None, photo=None, document=None,
+        voice=None, video=None, video_note=None, sticker=None,
+        from_user=SimpleNamespace(is_bot=True),
+        date=datetime(2026, 12, 11, 10, 30, tzinfo=timezone.utc))
+    update = SimpleNamespace(message=SimpleNamespace(reply_to_message=quoted))
+    ctx = _reply_context(update)
+    assert ctx['role'] == 'assistant'
+    assert ctx['text'] == 'purani baat'
+    assert ctx['ts'].startswith('2026-12-11T10:30')
+    # No reply -> None; photo reply falls back to a placeholder label
+    plain = SimpleNamespace(message=SimpleNamespace(reply_to_message=None))
+    assert _reply_context(plain) is None
+    photo_update = SimpleNamespace(message=SimpleNamespace(reply_to_message=SimpleNamespace(
+        text=None, caption='look', photo=[object()], document=None, voice=None,
+        video=None, video_note=None, sticker=None,
+        from_user=SimpleNamespace(is_bot=False), date=None)))
+    photo_ctx = _reply_context(photo_update)
+    assert photo_ctx['role'] == 'user' and photo_ctx['text'] == 'look'
+
+
+async def test_my_chat_member_promotion_auto_registers_group(monkeypatch):
+    '''Bot's own admin promotion (my_chat_member) registers the group.'''
+    from types import SimpleNamespace
+
+    import sirchatalot.tg.handlers as handlers
+
+    ensured = []
+
+    async def ensure_group(chat_id, title=None):
+        ensured.append((chat_id, title))
+        return {}
+
+    async def render_welcome(*args, **kwargs):
+        return ''
+
+    services = SimpleNamespace(groups=SimpleNamespace(
+        ensure_group=ensure_group, render_welcome=render_welcome))
+    monkeypatch.setattr(handlers, 'get_services', lambda context: services)
+    sent = []
+
+    async def send_message(*args, **kwargs):
+        sent.append((args, kwargs))
+
+    context = SimpleNamespace(bot=SimpleNamespace(
+        username='Jazzudi_bot', send_message=send_message))
+    update = SimpleNamespace(
+        effective_chat=SimpleNamespace(id=-1005305134356, title='Insprition Group',
+                                       type='supergroup'),
+        chat_member=None,
+        my_chat_member=SimpleNamespace(
+            old_chat_member=SimpleNamespace(status='member'),
+            new_chat_member=SimpleNamespace(
+                status='administrator',
+                user=SimpleNamespace(is_bot=True, first_name='Jazmin',
+                                     username='Jazzudi_bot'))))
+    await handlers.chat_member(update, context)
+    assert ensured == [(-1005305134356, 'Insprition Group')]
+    assert sent == []  # no welcome message for the bot itself
+
+
+async def test_group_membership_left_and_reactivation(db):
+    '''mark_membership: absent -> left (hidden everywhere), back -> active.'''
+    store = GroupStore(db)
+    await store.register('-1001', title='G1', verified=True)
+    rec = await store.mark_membership('-1001', False, member_status='kicked')
+    assert rec['status'] == 'left' and rec['left_at'] and rec['last_checked_at']
+    assert await store.list_groups(active_only=True) == []
+    assert await store.visible_group_ids(999, 999) == []
+    rec = await store.mark_membership(
+        '-1001', True, title='G1 renamed', member_status='administrator')
+    assert rec['status'] == 'active' and rec['title'] == 'G1 renamed'
+    assert rec['bot_member_status'] == 'administrator' and rec['left_at'] is None
+    # Live activity from a left group also reactivates it via ensure_group.
+    await store.mark_membership('-1001', False)
+    rec = await store.ensure_group('-1001')
+    assert rec['status'] == 'active'
+
+
+async def test_my_chat_member_kick_marks_group_left(monkeypatch):
+    '''Bot kicked (my_chat_member -> kicked) marks the group left, no welcome.'''
+    from types import SimpleNamespace
+
+    import sirchatalot.tg.handlers as handlers
+
+    marks = []
+
+    async def mark_membership(chat_id, present, title='', member_status=''):
+        marks.append((chat_id, present, member_status))
+        return {}
+
+    async def ensure_group(*args, **kwargs):
+        raise AssertionError('ensure_group must not run for a self-kick')
+
+    services = SimpleNamespace(groups=SimpleNamespace(
+        mark_membership=mark_membership, ensure_group=ensure_group))
+    monkeypatch.setattr(handlers, 'get_services', lambda context: services)
+    sent = []
+
+    async def send_message(*args, **kwargs):
+        sent.append((args, kwargs))
+
+    context = SimpleNamespace(bot=SimpleNamespace(
+        username='Jazzudi_bot', send_message=send_message))
+    update = SimpleNamespace(
+        effective_chat=SimpleNamespace(id=-1001, title='G', type='supergroup'),
+        chat_member=None,
+        my_chat_member=SimpleNamespace(
+            old_chat_member=SimpleNamespace(status='member'),
+            new_chat_member=SimpleNamespace(
+                status='kicked',
+                user=SimpleNamespace(is_bot=True, first_name='Bot',
+                                     username='Jazzudi_bot'))))
+    await handlers.chat_member(update, context)
+    assert marks == [(-1001, False, 'kicked')]
+    assert sent == []
+
+
+def _stub_membership(bot, outcomes, title='Renamed'):
+    '''Give the fake bot get_me/get_chat_member/get_chat with canned answers.'''
+    async def get_me():
+        return type('U', (), {'id': 777001})()
+
+    async def get_chat_member(chat_id, user_id):
+        assert user_id == 777001
+        outcome = outcomes[int(chat_id)]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return type('M', (), {'status': outcome})()
+
+    async def get_chat(chat_id):
+        return type('C', (), {'title': title})()
+
+    bot.get_me = get_me
+    bot.get_chat_member = get_chat_member
+    bot.get_chat = get_chat
+
+
+async def test_dashboard_group_refresh_syncs_membership(api, db):
+    '''POST /api/groups-refresh: present kept, gone -> left, flaky untouched.'''
+    from telegram.error import BadRequest
+
+    store = GroupStore(db)
+    await store.register('-1001', title='Current', verified=True)
+    await store.register('-1002', title='Stale', verified=True)
+    await store.register('-1003', title='Flaky', verified=True)
+    _stub_membership(api.fake_bot, {
+        -1001: 'administrator',
+        -1002: BadRequest('Bad Request: chat not found'),
+        -1003: RuntimeError('network down'),
+    }, title='Current renamed')
+    resp = await api.post('/api/groups-refresh', json={})
+    assert resp.status == 200
+    data = await resp.json()
+    assert (data['checked'], data['present'], data['removed'],
+            data['errors']) == (3, 1, 1, 1)
+    current = await store.get_group('-1001')
+    assert current['status'] == 'verified'
+    assert current['title'] == 'Current renamed'
+    assert current['bot_member_status'] == 'administrator'
+    assert (await store.get_group('-1002'))['status'] == 'left'
+    # Transient/network failure must not mark a group as removed.
+    assert (await store.get_group('-1003'))['status'] == 'verified'
+    # No success stamp while checks failed, so the next load retries.
+    assert await db.get_meta('groups_last_sync') is None
+
+
+async def test_dashboard_groups_auto_syncs_when_stale(api, db):
+    '''GET /api/groups auto-refreshes membership in the background when stale.'''
+    import asyncio
+
+    from telegram.error import BadRequest
+
+    store = GroupStore(db)
+    await store.register('-2001', title='Here', verified=True)
+    await store.register('-2002', title='Gone', verified=True)
+    _stub_membership(api.fake_bot, {
+        -2001: 'member',
+        -2002: BadRequest('Bad Request: chat not found'),
+    }, title='Here')
+    data = await (await api.get('/api/groups')).json()
+    assert data['syncing'] is True
+    for _ in range(60):
+        if not data['syncing'] and data.get('last_group_sync'):
+            break
+        await asyncio.sleep(0.1)
+        data = await (await api.get('/api/groups')).json()
+    assert data.get('last_group_sync')
+    assert (await store.get_group('-2001'))['bot_member_status'] == 'member'
+    assert (await store.get_group('-2002'))['status'] == 'left'
+
+
+def test_dashboard_group_refresh_ui_present():
+    '''Audience groups: refresh button, removed toggle, active-only counts.'''
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
+        html = f.read()
+    for marker in ("data-act=\"groups-refresh\"", "id=\"audShowRemoved\"",
+                   "refreshGroups", "'/api/groups-refresh'", 'activeGroups()',
+                   "v==='left'?'red'"):
+        assert marker in html, marker
+
+
+def test_dashboard_autosave_ui_present():
+    '''Toggles/forms autosave quietly so refresh never reverts them.'''
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
+        html = f.read()
+    for marker in ('queueAutosave', 'saveGroupQuiet', 'saveDefaultsQuiet',
+                   'state.openGroupId', "addEventListener('input'",
+                   'BC_DRAFT_KEY', 'SCH_DRAFT_KEY', 'loadSchDraft()',
+                   'saveIdentity(quiet=false)', 'saveBehaviour(quiet=false)',
+                   'saveLearning(quiet=false)', 'saveRuntime(quiet=false)',
+                   'saveTelegram(quiet=false)', "startsWith('g_')",
+                   "startsWith('f_')"):
+        assert marker in html, marker
+
+
+async def test_dashboard_behaviour_toggle_persists(api):
+    '''A behaviour toggle saved via the API survives a fresh GET (refresh).'''
+    resp = await api.post('/api/persona', json={
+        'behaviour': {'ignore_bots': True, 'reply_mode': 'all'}})
+    assert resp.status == 200
+    data = await (await api.get('/api/persona')).json()
+    assert data['behaviour']['ignore_bots'] is True
+    assert data['behaviour']['reply_mode'] == 'all'
+
+
+async def test_dashboard_chat_sessions_crud_and_isolation(api, db):
+    '''Sessions: main (legacy) always exists; each session's history is
+    fully separate; delete removes only that session's memory.'''
+    data = await (await api.get('/api/chat/sessions')).json()
+    assert data['ok'] and data['sessions']
+    main = [s for s in data['sessions'] if s['id'] == 'main']
+    assert main and main[0]['is_default'] is True
+
+    created = await (await api.post(
+        '/api/chat/sessions', json={'template': 'prompt'})).json()
+    sid = created['session']['id']
+    assert created['session']['title'] == 'Prompt template'
+    assert created['session']['template'] == 'prompt'
+    assert created['session']['message_count'] == 0
+
+    renamed = await (await api.post(
+        f'/api/chat/sessions/{sid}/rename',
+        json={'title': 'My template'})).json()
+    assert renamed['session']['title'] == 'My template'
+
+    await db.save_history(-999, [{'role': 'user', 'content': 'main hello'}])
+    await db.save_history(
+        -999, [{'role': 'user', 'content': 'session hello'}],
+        scope=f'session:{sid}')
+    main_msgs = await (await api.get('/api/chat')).json()
+    sess_msgs = await (await api.get(f'/api/chat?session={sid}')).json()
+    assert [m['text'] for m in main_msgs['messages']] == ['main hello']
+    assert [m['text'] for m in sess_msgs['messages']] == ['session hello']
+    assert sess_msgs['session_id'] == sid
+    assert (await api.get('/api/chat?session=nope123')).status == 404
+
+    deleted = await (await api.delete(
+        f'/api/chat/sessions/{sid}')).json()
+    assert deleted['deleted'] == sid
+    assert await db.get_history(-999, scope=f'session:{sid}') is None
+    assert (await db.get_history(-999))[0]['content'] == 'main hello'
+
+
+async def test_chat_undo_and_delete_respect_scope(db):
+    '''ChatManager undo/delete_chat operate on the requested session only.'''
+    manager, _ = make_manager(db, [])
+    await db.save_history(-999, [
+        {'role': 'user', 'content': 'a'},
+        {'role': 'assistant', 'content': 'b'}])
+    await db.save_history(-999, [
+        {'role': 'user', 'content': 'x'},
+        {'role': 'assistant', 'content': 'y'}], scope='session:abc')
+    assert await manager.undo(-999, scope='session:abc') is True
+    assert await db.get_history(-999, scope='session:abc') == []
+    assert len(await db.get_history(-999)) == 2
+    assert await manager.delete_chat(-999, scope='session:abc')
+    assert len(await db.get_history(-999)) == 2
+
+
+def test_dashboard_chat_sessions_ui_present():
+    '''Chat card: sessions panel, new/template/rename/delete affordances.'''
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
+        html = f.read()
+    for marker in ('id="sessionsPanel"', 'id="chatSessionTitle"',
+                   'data-act="sessions-toggle"', 'data-act="session-new"',
+                   'data-act="session-template"', 'data-act="session-delete"',
+                   'data-act="session-rename"', 'createSession',
+                   'deleteSession', 'SESSION_TEMPLATES',
+                   'session_id:state.chatSessionId'):
+        assert marker in html, marker
+
+
+def test_dashboard_broadcast_is_overlay_not_composer_card():
+    '''Broadcast lives in an overlay (opened from chat / Use in broadcast);
+    the old composer card and chat draft panel are gone entirely, the chat
+    card is full width and sessions open as a left sidebar.'''
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
+        html = f.read()
+    for marker in ('id="bcOverlay"',
+                   'data-act="broadcast-close"', 'openBroadcast()',
+                   'closeBroadcast()', 'id="sessionsScrim"',
+                   'data-act="sessions-close"', '.sessions-panel{position:absolute'):
+        assert marker in html, marker
+    for gone in ('draftPanel', 'draft-toggle', 'toggleDraft', 'composerBox',
+                 'id="composerBox"'):
+        assert gone not in html, gone
+    # exactly one broadcast textarea/media box, inside the overlay
+    assert html.count('id="bcText"') == 1
+    assert html.count('id="bcMediaBox"') == 1
+    overlay = html[html.index('id="bcOverlay"'):]
+    assert 'id="bcText"' in overlay
+    # Media sits above the message textarea in the overlay's left column
+    assert overlay.index('id="bcMediaBox"') < overlay.index('id="bcText"')
+    # AI-brief/generation block deleted from the overlay entirely
+    for gone in ('id="aiTopic"', 'data-act="bc-gen"', 'data-act="use-last"',
+                 'generateDraft', 'aiImageNote'):
+        assert gone not in html, gone
+    assert 'id="bcPicks"' in overlay
+    # Use in broadcast (fillComposer) opens the overlay
+    assert 'openBroadcast();' in html[html.index('function fillComposer'):html.index('async function generatePromptPatch')]
+
+
+def test_settings_media_storage_ui():
+    '''Filebase/S3 storage is configurable from Settings; saved credentials
+    are prefilled and the secret is only ever shown masked.'''
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
+        html = f.read()
+    for marker in ('Media storage (Filebase)', 'id="fbEndpoint"',
+                   'id="fbRegion"', 'id="fbBucket"', 'id="fbPrefix"',
+                   'id="fbAccessKey"', 'id="fbSecret"',
+                   'data-act="storage-save"', 'data-act="storage-test"',
+                   "api('/api/storage')",
+                   "post('/api/storage',storageForm())",
+                   "post('/api/storage/test',storageForm())",
+                   'secret_access_key_set',
+                   'loadStorageSettings()'):
+        assert marker in html, marker
+
+
+def test_dashboard_sidebar_closes_on_outside_tap():
+    '''Mobile sidebar: shared backdrop above content, tap-outside closes.'''
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
+        html = f.read()
+    for marker in ('function closeSidebar()', 'function syncSidebarBackdrop()',
+                   "closest('#backdrop')", "closest('#mobMenu')",
+                   'z-index:95', 'overflow-x:hidden;overscroll-behavior:contain',
+                   '.brand,.nav-label,.side-foot{flex:none}',
+                   '.nav button,.nav .nav-label{flex:none}',
+                   'function syncNavFade()', '.scroll-fade{'):
+        assert marker in html, marker
+
+
+def test_dashboard_titles_gone_top_actions_in_sidebar():
+    '''Page titles block deleted; sidebar top-actions row deleted;
+    the topbar remains only as the mobile menu-button row.'''
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
+        html = f.read()
+    for gone in ('class="titles"', 'id="pageTitle"', 'id="pageSub"',
+                 'function setTitle', 'setTitle(SECTIONS'):
+        assert gone not in html, gone
+    side_foot = html[html.index('class="side-foot"'):html.index('</aside>')]
+    assert 'top-actions' not in side_foot
+    assert 'live-pill' not in side_foot
+    assert 'data-act="refresh"' not in side_foot
+    assert 'me-avatar' not in html
+    assert 'id="mobMenu"' in html  # mobile menu button stays in the topbar
+
+
+def test_dashboard_user_details_are_overlay_from_dots_menu():
+    '''Snapshot/Memories/Files live in a slide-over opened from the ⋮
+    button in the user chat head — no side column in the layout.'''
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
+        html = f.read()
+    for marker in ('id="userPanel"', 'id="userScrim"',
+                   'data-act="user-panel-open"', 'data-act="user-panel-close"',
+                   'id="i-dots"', 'function openUserPanel()',
+                   'function closeUserPanel()', '.user-panel{position:absolute',
+                   'id="userSide"'):
+        assert marker in html, marker
+    for gone in ('user-studio', 'class="user-side"'):
+        assert gone not in html, gone
+
+
+async def test_dashboard_chat_tool_toggles_scopes(api, db):
+    '''RAG/Web toggles: session and new-user scopes are independent.'''
+    created = await (await api.post(
+        '/api/chat/sessions', json={'template': 'blank'})).json()
+    sid = created['session']['id']
+    state = await (await api.get(
+        f'/api/chat/tool-toggles?session={sid}')).json()
+    assert state['session'] == {'rag': True, 'web': True, 'behaviour': False}
+    assert state['new_user'] == {'rag': True, 'web': False}
+    assert 'global' not in state
+    assert state['effective'] == state['session']
+
+    main_before = await (await api.get(
+        '/api/chat/tool-toggles?session=main')).json()
+    resp = await api.post('/api/chat/tool-toggles', json={
+        'scope': 'session', 'key': 'web', 'enabled': False,
+        'session_id': sid})
+    data = await resp.json()
+    assert data['session']['web'] is False
+    assert data['effective']['web'] is False
+    main_state = await (await api.get(
+        '/api/chat/tool-toggles?session=main')).json()
+    # Toggling one session never leaks into another (main keeps its value,
+    # seeded from the admin user's legacy tool disables).
+    assert main_state['session'] == main_before['session']
+
+    # Bot Behaviour toggle is per-session only (never new_user/global)
+    resp = await api.post('/api/chat/tool-toggles', json={
+        'scope': 'session', 'key': 'behaviour', 'enabled': True,
+        'session_id': sid})
+    data = await resp.json()
+    assert data['session']['behaviour'] is True
+    main_state = await (await api.get(
+        '/api/chat/tool-toggles?session=main')).json()
+    assert main_state['session']['behaviour'] is False
+    resp = await api.post('/api/chat/tool-toggles', json={
+        'scope': 'new_user', 'key': 'behaviour', 'enabled': True})
+    assert resp.status == 400
+
+    resp = await api.post('/api/chat/tool-toggles', json={
+        'scope': 'new_user', 'key': 'rag', 'enabled': False})
+    data = await resp.json()
+    assert data['new_user']['rag'] is False
+    disabled = await db.new_user_disabled_tools()
+    assert {'semantic_search', 'read_file', 'web_search'} <= disabled
+    assert (await api.get('/api/chat/tool-toggles?session=nope')).status == 404
+
+
+async def test_rag_grounded_turn_injects_sources_and_blocks_web(db):
+    '''RAG ON: backend pre-retrieves (multi-query for promo asks), injects a
+    trusted source block, and web_search is not offered that turn.'''
+    from sirchatalot.files.rag import Hit
+    from tests.test_chat_manager import text_result
+
+    queries = []
+
+    class FakeRAG:
+        async def semantic_search(self, text, user_id=None, n_results=None,
+                                  max_distance=None):
+            queries.append(text)
+            return [Hit(document='Fitness plan costs 999 rupees per month '
+                                  'with trainer support.',
+                        filename='offer.pdf', distance=0.1)]
+
+    manager, registry = make_manager(
+        db, [text_result('template based on sources')], files_rag=FakeRAG())
+    manager.web_search = object()  # web tool would be offered if not blocked
+    outcome = await manager.process_text(
+        4242, 'Give me a promotional template using rag',
+        rag_grounded=True, disabled_tools={'web_search'})
+    assert outcome.text == 'template based on sources'
+    call = registry.engines['primary'].calls[0]
+    system = call['messages'][0]['content']
+    assert 'Trusted source material' in system
+    assert 'Fitness plan costs 999 rupees' in system
+    assert 'offer.pdf' in system
+    assert 'never mention this block' in system
+    assert any('offers pricing' in q for q in queries)
+    assert 'web_search' not in str(call['tools'])
+
+
+async def test_rag_grounded_no_hits_stays_natural(db):
+    '''RAG ON + no hits: strict no-fabrication block, no internal terms.'''
+    from tests.test_chat_manager import text_result
+
+    class EmptyRAG:
+        async def semantic_search(self, text, user_id=None, n_results=None,
+                                  max_distance=None):
+            return []
+
+    manager, registry = make_manager(
+        db, [text_result('yeh mujhe nahi pata')], files_rag=EmptyRAG())
+    outcome = await manager.process_text(
+        4242, 'What is the secret discount code?', rag_grounded=True,
+        disabled_tools={'web_search'})
+    assert outcome.text == 'yeh mujhe nahi pata'
+    system = registry.engines['primary'].calls[0]['messages'][0]['content']
+    assert 'No relevant information was found' in system
+    assert 'Never mention searches' in system
+
+
+async def test_rag_off_turn_has_no_grounding_or_retrieval(db):
+    '''RAG OFF (default): no pre-retrieval and no grounding block.'''
+    from tests.test_chat_manager import text_result
+
+    queries = []
+
+    class SpyRAG:
+        async def semantic_search(self, text, user_id=None, n_results=None,
+                                  max_distance=None):
+            queries.append(text)
+            return []
+
+    manager, registry = make_manager(
+        db, [text_result('hello')], files_rag=SpyRAG())
+    outcome = await manager.process_text(4242, 'hello')
+    assert outcome.text == 'hello'
+    assert queries == []
+    system = registry.engines['primary'].calls[0]['messages'][0]['content']
+    assert 'Trusted source material' not in system
+    assert 'Grounded source rules' not in system
+
+
+async def test_behaviour_toggle_controls_persona_and_keyword(db):
+    '''behaviour_enabled=False: no master prompt, no keyword replies.
+    True: Bot Behaviour applies. None: per-user flag resolves.'''
+    from tests.test_chat_manager import text_result
+
+    class StubPersona:
+        async def prompt_block(self, **kwargs):
+            return '# Persona\\nMASTER SECRET PROMPT'
+
+        async def keyword_reply(self, text):
+            return 'KEYWORD REPLY' if text == 'ping' else None
+
+        async def apply_quality(self, text):
+            return text
+
+    manager, registry = make_manager(
+        db, [text_result('model one'), text_result('model two'),
+             text_result('model three')],
+        persona=StubPersona())
+    engine = registry.engines['primary']
+
+    on = await manager.process_text(4242, 'hello', behaviour_enabled=True)
+    assert on.text == 'model one'
+    assert 'MASTER SECRET PROMPT' in engine.calls[0]['messages'][0]['content']
+
+    off = await manager.process_text(4242, 'ping', behaviour_enabled=False)
+    assert off.text == 'model two'  # keyword fast-path skipped
+    assert 'MASTER SECRET PROMPT' not in \
+        engine.calls[1]['messages'][0]['content']
+
+    kw = await manager.process_text(4242, 'ping', behaviour_enabled=True)
+    assert kw.text == 'KEYWORD REPLY'
+    assert len(engine.calls) == 2  # keyword path made no model call
+
+    await db.collection('users').update_one(
+        {'_id': 4243}, {'$set': {'behaviour_enabled': False}}, upsert=True)
+    resolved = await manager.process_text(4243, 'hello')
+    assert resolved.text == 'model three'
+    assert 'MASTER SECRET PROMPT' not in \
+        engine.calls[2]['messages'][0]['content']
+
+
+async def test_chat_process_text_honours_disabled_tools(db):
+    '''process_text accepts a per-turn disabled_tools override.'''
+    from tests.test_chat_manager import text_result
+
+    manager, _ = make_manager(db, [text_result('hello')])
+    outcome = await manager.process_text(
+        4242, 'hi',
+        disabled_tools={'web_search', 'semantic_search', 'read_file'})
+    assert outcome is not None and outcome.text == 'hello'
+
+
+def test_dashboard_chat_tool_toggles_ui_present():
+    '''Grouped RAG/Web toggles popover; chat head buttons replaced.'''
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
+        html = f.read()
+    for marker in ('id="toolsPop"', 'data-act="tools-toggle"',
+                   'id="ttSessionRag"', 'id="ttSessionWeb"',
+                   'id="ttNewRag"', 'id="ttNewWeb"',
+                   'id="ttSessionBehaviour"', 'id="uttUserBehaviour"',
+                   'loadToolToggles', 'saveToolToggle',
+                   'id="userToolsPop"', 'data-act="user-tools-toggle"',
+                   'id="uttUserRag"', 'id="uttUserWeb"',
+                   'id="uttNewRag"', 'id="uttNewWeb"',
+                   'loadUserToolToggles', 'saveUserToolToggle',
+                   'id="botLivePill"', 'id="modelLivePill"',
+                   'id="sysLivePill"', 'id="modelRowLiveDot"',
+                   'data-act="model-test"', 'loadSettingsLive',
+                   'testModelConnection', '/api/models/test',
+                   '/api/chat/tool-toggles',
+                   'title="Clear chat history"'):
+        assert marker in html, marker
+    for gone in ('id="broadcastBtn"', 'title="Undo last exchange"',
+                 'title="Regenerate last answer"', 'title="Clear this chat"',
+                 'ttGlobalRag', 'ttGlobalWeb'):
+        assert gone not in html, gone
+
+
+async def test_dashboard_user_tool_toggles(api, db):
+    '''Audience user chat toggles write that user's disabled_tools.'''
+    state = await (await api.get('/api/users/424242/tool-toggles')).json()
+    assert state['user'] == {'rag': True, 'web': False, 'behaviour': True}
+    assert state['new_user'] == {'rag': True, 'web': False}
+
+    data = await (await api.post('/api/users/424242/tool-toggles', json={
+        'key': 'web', 'enabled': True})).json()
+    assert data['user']['web'] is True
+    assert 'web_search' not in await db.get_disabled_tools(424242)
+
+    data = await (await api.post('/api/users/424242/tool-toggles', json={
+        'key': 'rag', 'enabled': False})).json()
+    assert data['user']['rag'] is False
+    assert {'semantic_search', 'read_file'} <= \
+        await db.get_disabled_tools(424242)
+
+    data = await (await api.post('/api/users/424242/tool-toggles', json={
+        'key': 'behaviour', 'enabled': False})).json()
+    assert data['user']['behaviour'] is False
+    profile = await db.collection('users').find_one({'_id': 424242})
+    assert profile['behaviour_enabled'] is False
+    assert (await api.get('/api/users/0/tool-toggles')).status == 400
+
+
+async def test_dashboard_images_status_requires_auth_probe(db):
+    '''Status "connected" needs a successful authenticated probe — a public
+    OpenAPI document alone (401 on real endpoints) must not report live.'''
+    cfg = make_config(telegram={'token': 't', 'admin_id': 999})
+    server = DashboardServer(db, cfg, FakeApplication())
+    disc = {'generate': '/api/v1/queue/{queue_id}/enqueue_batch',
+            'queue_item': '/api/v1/queue/{queue_id}/i/{item_id}',
+            'queue_summary': None,
+            'image': '/api/v1/images/i/{image_name}',
+            'workflows': '/api/v1/workflows/',
+            'workflow_detail': '/api/v1/workflows/i/{workflow_id}',
+            'auth_schemes': {'HTTPBearer': {'type': 'http',
+                                            'scheme': 'bearer'}},
+            'auth_required': True}
+
+    async def fake_discover(base):
+        return disc
+
+    async def unauth_call(base, disc_, method, path, json_body=None,
+                          timeout=30):
+        return 401, {'detail': 'Unauthorized'}
+
+    server._invokeai_discover = fake_discover
+    server._invokeai_call = unauth_call
+    async with TestClient(TestServer(server._app())) as http:
+        bad = await (await http.get('/api/images/status')).json()
+        assert bad['reachable'] is True
+        assert bad['connected'] is False
+        assert bad['authenticated'] is False and bad['auth_failed'] is True
+        assert 'authentication failed' in bad['error']
+
+        async def ok_call(base, disc_, method, path, json_body=None,
+                          timeout=30):
+            if path == '/api/v1/workflows/':
+                return 200, []
+            return 404, {'detail': 'not found'}
+
+        server._invokeai_call = ok_call
+        good = await (await http.get('/api/images/status')).json()
+        assert good['connected'] is True and good['authenticated'] is True
+
+
+async def test_apply_configured_model_fills_loader_from_server_models(db):
+    '''Model injection: configured key wins; identifier filtered to schema
+    fields; family-matched auto-pick when nothing is configured.'''
+    cfg = make_config(telegram={'token': 't', 'admin_id': 999})
+    server = DashboardServer(db, cfg, FakeApplication())
+    models = [
+        {'key': 'k1', 'hash': 'h1', 'name': 'Bad VAE', 'type': 'vae',
+         'base': 'flux', 'junk': 1},
+        {'key': 'k2', 'hash': 'h2', 'name': 'My SDXL', 'type': 'main',
+         'base': 'sdxl', 'format': 'checkpoint', 'junk': 2},
+        {'key': 'k3', 'hash': 'h3', 'name': 'Other', 'type': 'main',
+         'base': 'flux'}]
+
+    async def fake_call(base, disc_, method, path, json_body=None,
+                        timeout=30):
+        return 200, {'models': models}
+
+    server._invokeai_call = fake_call
+    disc = {'models': '/api/v2/models/',
+            'model_id_fields': ['key', 'hash', 'name', 'type', 'base',
+                                'format']}
+    graph = {'id': 'g', 'edges': [], 'nodes': {
+        'l1': {'id': 'l1', 'type': 'sdxl_model_loader'}}}
+    out = await server._apply_configured_model('http://x', disc, graph)
+    assert out['nodes']['l1']['model']['key'] == 'k2'
+    assert 'junk' not in out['nodes']['l1']['model']
+
+    await db.set_meta('invokeai_image_model', 'k3')
+    graph2 = {'id': 'g', 'edges': [], 'nodes': {
+        'l1': {'id': 'l1', 'type': 'sdxl_model_loader'}}}
+    out2 = await server._apply_configured_model('http://x', disc, graph2)
+    assert out2['nodes']['l1']['model']['key'] == 'k3'
+
+
+def test_build_zimage_graph_from_installed_models():
+    '''Z-Image builder wires loader/encoders/denoise from installed models.'''
+    models = [
+        {'key': 'vlk', 'hash': 'vlh', 'name': 'Qwen3-VL 4B Encoder',
+         'type': 'qwen3_vl_encoder', 'base': 'any', 'junk': 0},
+        {'key': 'vk', 'hash': 'vh', 'name': 'VAE', 'type': 'vae',
+         'base': 'flux', 'junk': 1},
+        {'key': 'ek', 'hash': 'eh', 'name': 'Qwen Encoder',
+         'type': 'qwen3_encoder', 'base': 'any', 'junk': 2},
+        {'key': 'zk', 'hash': 'zh', 'name': 'Z-Image Turbo', 'type': 'main',
+         'base': 'z-image', 'format': 'gguf_quantized', 'junk': 3}]
+    g = DashboardServer._build_zimage_graph(
+        models, 'a red cube', 'blurry',
+        ['key', 'hash', 'name', 'type', 'base', 'format'], '')
+    assert g['nodes']['loader']['type'] == 'z_image_model_loader'
+    assert g['nodes']['loader']['model']['key'] == 'zk'
+    assert 'junk' not in g['nodes']['loader']['model']
+    assert g['nodes']['loader']['qwen3_encoder_model']['key'] == 'ek'
+    assert g['nodes']['loader']['vae_model']['key'] == 'vk'
+    assert g['nodes']['enc_pos']['prompt'] == 'a red cube'
+    assert g['nodes']['enc_neg']['prompt'] == 'blurry'
+    assert g['nodes']['l2i']['type'] == 'z_image_l2i'
+    assert g['nodes']['denoise']['width'] == 1024
+    assert g['nodes']['denoise']['height'] == 1024
+    g2 = DashboardServer._build_zimage_graph(
+        models, 'a red cube', 'blurry',
+        ['key', 'hash', 'name', 'type', 'base', 'format'], '', 768, 1152)
+    assert g2['nodes']['denoise']['width'] == 768
+    assert g2['nodes']['denoise']['height'] == 1152
+    assert DashboardServer._build_zimage_graph(
+        [{'key': 'x', 'type': 'vae', 'base': 'flux'}], 'p', '') is None
+
+
+def test_image_size_parsing_and_clamp():
+    '''Size input: explicit dims win, "WxH" string works, clamped to
+    256–2048 and rounded to multiples of 8; junk falls back to 1024.'''
+    assert DashboardServer._image_size({}) == (1024, 1024)
+    assert DashboardServer._image_size(
+        {'width': 768, 'height': 1152}) == (768, 1152)
+    assert DashboardServer._image_size(
+        {'size': '720x1280'}) == (720, 1280)
+    assert DashboardServer._image_size(
+        {'width': 99999, 'height': 10}) == (2048, 256)
+    assert DashboardServer._image_size(
+        {'width': 1000, 'height': 'junk'}) == (1000, 1024)
+
+
+def test_build_flux3_graph_from_installed_models():
+    '''FLUX.3 builder wires flux3 loader + VL encoder + flux2-base VAE and
+    rounds dimensions to multiples of 16 (schema requirement).'''
+    models = [
+        {'key': 'vk1', 'name': 'FLUX.1 ae', 'type': 'vae', 'base': 'flux'},
+        {'key': 'vk2', 'name': 'FLUX.2 VAE', 'type': 'vae', 'base': 'flux2'},
+        {'key': 'ek', 'name': 'Qwen3-VL 4B Encoder',
+         'type': 'qwen3_vl_encoder', 'base': 'any'},
+        {'key': 'fk', 'name': 'FLUX.3 Klein (GGUF Q4_K_M)', 'type': 'main',
+         'base': 'flux3', 'format': 'gguf_quantized'}]
+    g = DashboardServer._build_flux3_graph(
+        models, 'a red cube', 'blurry',
+        ['key', 'hash', 'name', 'type', 'base', 'format'], '', 1000, 768)
+    assert g['nodes']['loader']['type'] == 'flux3_model_loader'
+    assert g['nodes']['loader']['model']['key'] == 'fk'
+    assert g['nodes']['loader']['qwen3_vl_encoder_model']['key'] == 'ek'
+    assert g['nodes']['loader']['vae_model']['key'] == 'vk2'
+    assert g['nodes']['denoise']['type'] == 'flux3_denoise'
+    assert g['nodes']['denoise']['width'] % 16 == 0
+    assert g['nodes']['denoise']['height'] == 768
+    assert g['nodes']['vdecode']['type'] == 'flux2_vae_decode'
+    assert DashboardServer._build_flux3_graph(
+        [{'key': 'x', 'type': 'main', 'base': 'sdxl'}], 'p', '') is None
+    assert DashboardServer._workflow_prefer_for_base('flux3') == \
+        ('text to image - flux',)
+
+
+def test_invokeai_discovery_and_payload_helpers():
+    '''OpenAPI discovery finds enqueue/queue/image/workflow paths dynamically;
+    graph adaptation sets prompt/negative/seed; job state normalization.'''
+    spec = {'paths': {
+        '/api/v1/queue/{queue_id}/enqueue_batch': {'post': {}},
+        '/api/v1/queue/{queue_id}/i/{item_id}': {'get': {}},
+        '/api/v1/images/i/{image_name}': {'get': {}},
+        '/api/v1/images/i/{image_name}/full': {'get': {}},
+        '/api/v1/workflows/': {'get': {}},
+        '/api/v1/workflows/i/{workflow_id}': {'get': {}},
+        '/api/v1/models/': {'get': {}},
+    }, 'components': {'securitySchemes': {
+        'HTTPBearer': {'type': 'http', 'scheme': 'bearer'}}},
+        'security': [{'HTTPBearer': []}]}
+    disc = DashboardServer._parse_invokeai_spec(spec)
+    assert disc['generate'].endswith('/enqueue_batch')
+    assert disc['queue_item'].endswith('/i/{item_id}')
+    assert disc['image'].endswith('/images/i/{image_name}/full')
+    assert disc['workflows'].endswith('/workflows/')
+    assert disc['auth_required'] is True
+
+    graph = {'id': 'g', 'nodes': {
+        'a': {'id': 'a', 'type': 'txt2img', 'fields': {
+            'prompt': 'old', 'negative_prompt': 'bad', 'seed': 5}},
+        'b': {'id': 'b', 'type': 'compel_neg',
+              'fields': {'prompt': 'oldneg'}}}, 'edges': []}
+    adapted = DashboardServer._adapt_invoke_graph(
+        graph, 'new prompt', 'no blur')
+    assert adapted['nodes']['a']['fields']['prompt'] == 'new prompt'
+    assert adapted['nodes']['a']['fields']['negative_prompt'] == 'no blur'
+    assert adapted['nodes']['a']['fields']['seed'] != 5
+    assert adapted['nodes']['b']['fields']['prompt'] == 'no blur'
+    assert graph['nodes']['a']['fields']['prompt'] == 'old'
+
+    # Frontend workflow format (nodes list of invocation wrappers with
+    # data.inputs descriptors) converts to API dict format.
+    frontend = {'id': 'wf', 'nodes': [
+        {'id': 'n1', 'type': 'invocation', 'position': {'x': 0, 'y': 0},
+         'data': {'id': 'n1', 'version': '1.3.0', 'nodePack': 'invokeai',
+                  'label': '', 'type': 'compel',
+                  'inputs': {'prompt': {'name': 'prompt', 'value': 'old'},
+                             'clip': {'name': 'clip', 'label': ''}}}},
+        {'id': 'n2', 'type': 'invocation',
+         'data': {'id': 'n2', 'type': 'noise',
+                  'inputs': {'seed': {'value': 7},
+                             'width': {'value': 512}}}}],
+        'edges': [{'id': 'e1', 'source': 'n2', 'target': 'n1',
+                   'sourceHandle': 'value', 'targetHandle': 'clip'}]}
+    converted = DashboardServer._adapt_invoke_graph(frontend, 'new prompt')
+    assert converted['nodes']['n1']['type'] == 'compel'
+    assert converted['nodes']['n1']['prompt'] == 'new prompt'
+    assert 'clip' not in converted['nodes']['n1']
+    assert converted['edges'][0]['source'] == {'node_id': 'n2', 'field': 'value'}
+    assert converted['edges'][0]['destination'] == {'node_id': 'n1', 'field': 'clip'}
+    sized = DashboardServer._adapt_invoke_graph(
+        frontend, 'new prompt', '', 768, 1152)
+    assert sized['nodes']['n2']['width'] == 768
+    assert sized['nodes']['n2']['height'] == 1152
+
+    # String-node prompt wiring + collapsed edges are dropped on convert.
+    frontend2 = {'id': 'wf2', 'nodes': [
+        {'id': 'p1', 'type': 'invocation',
+         'data': {'id': 'p1', 'type': 'string',
+                  'inputs': {'value': {'value': 'old positive'}}}},
+        {'id': 'c1', 'type': 'invocation',
+         'data': {'id': 'c1', 'type': 'compel',
+                  'inputs': {'prompt': {'name': 'prompt'},
+                             'clip': {'name': 'clip'}}}},
+        {'id': 'd1', 'type': 'invocation',
+         'data': {'id': 'd1', 'type': 'denoise_latents',
+                  'inputs': {'positive_conditioning': {'name': 'positive_conditioning'}}}}],
+        'edges': [
+            {'id': 'e1', 'type': 'default', 'source': 'p1', 'target': 'c1',
+             'sourceHandle': 'value', 'targetHandle': 'prompt'},
+            {'id': 'e2', 'type': 'default', 'source': 'c1', 'target': 'd1',
+             'sourceHandle': 'conditioning',
+             'targetHandle': 'positive_conditioning'},
+            {'id': 'e3', 'type': 'collapsed', 'source': 'p1',
+             'target': 'c1'}]}
+    conv2 = DashboardServer._adapt_invoke_graph(
+        frontend2, 'new prompt', 'neg text')
+    assert conv2['nodes']['p1']['value'] == 'new prompt'
+    assert len(conv2['edges']) == 2
+
+    done = DashboardServer._extract_job_state(
+        {'queue_item': {'status': 'completed'},
+         'results': {'images': [{'image_name': 'x.webp'}]}})
+    assert done['status'] == 'completed' and done['images'] == ['x.webp']
+    running = DashboardServer._extract_job_state(
+        {'queue_item': {'status': 'in_progress', 'progress': 0.5}})
+    assert running['status'] == 'running' and running['progress'] == 0.5
+
+
+async def test_dashboard_images_generate_gallery_and_stage(db):
+    '''Generate via workflows template -> poll -> persist -> stage for broadcast.'''
+    cfg = make_config(telegram={'token': 't', 'admin_id': 999})
+    server = DashboardServer(db, cfg, FakeApplication())
+    disc = {'generate': '/api/v1/queue/{queue_id}/enqueue_batch',
+            'queue_item': '/api/v1/queue/{queue_id}/i/{item_id}',
+            'queue_summary': None,
+            'image': '/api/v1/images/i/{image_name}',
+            'workflows': '/api/v1/workflows/',
+            'workflow_detail': '/api/v1/workflows/i/{workflow_id}',
+            'auth_schemes': {}, 'auth_required': False}
+    sent = {}
+
+    async def fake_discover(base):
+        return disc
+
+    async def fake_call(base, disc_, method, path, json_body=None,
+                        timeout=30):
+        if path == '/api/v1/workflows/':
+            return 200, [{'id': 'wf1', 'name': 'Text to Image'}]
+        if path == '/api/v1/workflows/i/wf1':
+            return 200, {'workflow': {'id': 'wf1'}, 'graph': {
+                'id': 'g', 'nodes': {'n1': {
+                    'id': 'n1', 'type': 'txt2img',
+                    'fields': {'prompt': 'old', 'seed': 1}}}, 'edges': []}}
+        if path.endswith('/enqueue_batch'):
+            sent['body'] = json_body
+            return 200, {'queue_id': 'default', 'item_ids': [7],
+                         'enqueued': 1}
+        if path == '/api/v1/queue/default/i/7':
+            return 200, {'queue_item': {'status': 'completed'},
+                         'results': {'images': [{'image_name': 'img1.webp'}]}}
+        return 404, {'detail': 'not found'}
+
+    async def fake_fetch(base, disc_, image_name):
+        return b'PNGDATA', 'image/webp'
+
+    server._invokeai_discover = fake_discover
+    server._invokeai_call = fake_call
+    server._invokeai_fetch_bytes = fake_fetch
+
+    async with TestClient(TestServer(server._app())) as http:
+        gen = await (await http.post('/api/images/generate', json={
+            'prompt': 'a red cube', 'negative_prompt': 'blurry',
+            'width': 768, 'height': 1152})).json()
+        assert gen['job_id'] == 'default:7'
+        assert gen['width'] == 768 and gen['height'] == 1152
+        fields = sent['body']['batch']['graph']['nodes']['n1']['fields']
+        assert fields['prompt'] == 'a red cube'
+        assert fields['width'] == 768 and fields['height'] == 1152
+
+        job = await (await http.get(
+            '/api/images/jobs/default%3A7')).json()
+        assert job['status'] == 'completed'
+        assert job['images'][0]['image_name'] == 'img1.webp'
+        rid = job['images'][0]['id']
+
+        gallery = await (await http.get('/api/images/gallery')).json()
+        assert [g['prompt'] for g in gallery['images']] == ['a red cube']
+        assert gallery['images'][0]['width'] == 768
+        assert gallery['images'][0]['height'] == 1152
+
+        staged = await (await http.post(
+            f'/api/images/{rid}/stage', json={})).json()
+        assert staged['kind'] == 'photo'
+        assert server._broadcast_media[staged['media_token']]['data'] == \
+            b'PNGDATA'
+
+
+async def test_dashboard_images_delete_removes_gallery_record(api, db):
+    '''DELETE /api/images/{rid} removes the gallery record (404 if absent).'''
+    from datetime import datetime, timezone
+    coll = db.collection('generated_images')
+    await coll.insert_one({
+        '_id': 'deltest1', 'job_id': 'j1', 'image_name': 'x.webp',
+        'prompt': 'to delete', 'negative_prompt': '', 'width': 512,
+        'height': 512, 'base_url': '',
+        'created_at': datetime.now(timezone.utc)})
+    before = await (await api.get('/api/images/gallery')).json()
+    assert [g['id'] for g in before['images']] == ['deltest1']
+
+    resp = await api.delete('/api/images/deltest1')
+    body = await resp.json()
+    assert resp.status == 200 and body['deleted'] is True and body['id'] == 'deltest1'
+
+    after = await (await api.get('/api/images/gallery')).json()
+    assert after['images'] == []
+    again = await api.delete('/api/images/deltest1')
+    assert again.status == 404
+
+
+async def test_dashboard_images_settings_never_returns_token(api, db):
+    resp = await api.post('/api/images/settings', json={
+        'server_url': 'http://127.0.0.1:9999/', 'auth_token': 'sekret123',
+        'image_model': 'model-key-1'})
+    body = await resp.json()
+    assert body['server_url'] == 'http://127.0.0.1:9999'
+    assert body['auth_configured'] is True
+    assert body['image_model'] == 'model-key-1'
+    assert await db.get_meta('invokeai_image_model') == 'model-key-1'
+    assert 'sekret123' not in str(body)
+
+    # Partial saves (e.g. changing only the image model, or a blank token
+    # field) must never clear the server URL or the saved token — that
+    # made the model selection appear to reset after a refresh.
+    resp = await api.post('/api/images/settings', json={
+        'image_model': 'model-key-2', 'auth_token': ''})
+    body = await resp.json()
+    assert body['server_url'] == 'http://127.0.0.1:9999'
+    assert body['image_model'] == 'model-key-2'
+    assert body['auth_configured'] is True
+    assert await db.get_meta('invokeai_auth_token') == 'sekret123'
+    assert await db.get_meta('invokeai_server_url') == 'http://127.0.0.1:9999'
+    status = await (await api.get('/api/images/status')).json()
+    assert status['image_model'] == 'model-key-2'
+    assert status['server_url'] == 'http://127.0.0.1:9999'
+
+
+def test_dashboard_images_ui_present():
+    '''Images section: prompt/generate, status pill, skeletons, gallery.'''
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
+        html = f.read()
+    for marker in ('data-nav="images"', 'render:renderImages',
+                   'id="imgCanvas"', 'id="imgPrompt"', 'id="imgStatusPill"',
+                   'data-act="images-generate"',
+                   'data-act="images-gallery-open"',
+                   'id="imgGalleryOverlay"', 'data-act="image-use"',
+                   'data-act="image-delete"', 'deleteGeneratedImage',
+                   "del('/api/images/'+encodeURIComponent(rid))",
+                   'id="invServerUrl"', 'id="invAuthToken"',
+                   'id="invLivePill"', 'data-act="invokeai-test"',
+                   'id="invImageModel"', 'loadInvokeaiModels',
+                   'testInvokeaiConnection', 'syncInvLive',
+                   'data-act="invokeai-settings-save"',
+                   'id="imgSize"', 'id="imgCustomSize"', 'id="imgWidth"',
+                   'id="imgHeight"', 'imgSizeSelection',
+                   'restoreImgSizeControls',
+                   'pollImageJob', '/api/images/generate', 'img-skel',
+                   'id="invTestResult"', 'renderInvTestResult'):
+        assert marker in html, marker
+    # InvokeAI connection settings live in Settings, not on the Images card
+    assert 'class="img-settings"' not in html
+    assert 'id="imgServerUrl"' not in html
+    assert 'id="imgAuthToken"' not in html
+
+
+def _campaign_fake_llm(counters=None, fail_text_once=False):
+    counters = counters if counters is not None else {}
+
+    async def fake_chat(system, user, max_tokens=1200):
+        counters.setdefault('systems', []).append(system)
+        counters.setdefault('users', []).append(user)
+        if 'senior advertising strategist' in system:
+            counters['understand'] = counters.get('understand', 0) + 1
+            return json.dumps({'objective': 'Sell gym memberships',
+                               'audience': 'Beginners',
+                               'product': 'Morning yoga batch',
+                               'angle': 'First week free',
+                               'key_message': 'Calm mornings, friendly coach'})
+        if 'separate verified company facts' in system:
+            counters['research'] = counters.get('research', 0) + 1
+            return json.dumps({'verified_facts': ['Opens at 6 AM daily'],
+                               'external_facts': [], 'notes': 'From docs'})
+        if 'advertising copywriter' in system:
+            counters['text'] = counters.get('text', 0) + 1
+            if fail_text_once and counters['text'] == 1:
+                raise RuntimeError('model exploded')
+            return json.dumps({'headline': 'Your Calmest Morning Yet',
+                               'copy': 'Join our morning yoga batch today.',
+                               'benefits': ['First week free', 'Small groups'],
+                               'cta': 'Book your free trial today',
+                               'hashtags': '#yoga #morning'})
+        if 'visual creative director' in system:
+            counters['visual'] = counters.get('visual', 0) + 1
+            return json.dumps({
+                'image_prompt': 'Bright yoga studio at sunrise, people stretching, warm light',
+                'negative_prompt': 'blurry, watermark',
+                'aspect_ratio': '768x1024', 'style_notes': 'photorealistic'})
+        raise AssertionError(f'unexpected LLM system prompt: {system[:80]}')
+
+    return fake_chat
+
+
+async def _campaign_stub_server(db, *, fail_text_once=False):
+    cfg = make_config(telegram={'token': 't', 'admin_id': 999})
+    server = DashboardServer(db, cfg, FakeApplication())
+    counters = {}
+    server._campaign_chat_text = _campaign_fake_llm(counters, fail_text_once)
+
+    async def fake_rag(queries):
+        return [{'text': 'The studio opens at 6 AM daily.',
+                 'filename': 'info.txt'}]
+
+    async def fake_web_fail(query):
+        raise AssertionError('web search must not run when RAG has facts')
+
+    async def fake_image(prompt, negative, width, height, persist_key):
+        assert (width, height) == (768, 1024)
+        views = await server._persist_generated(
+            'http://invokeai.local', persist_key, prompt, negative,
+            ['camp-img.png'], width, height)
+        return views[0]
+
+    async def fake_discover(base):
+        return {'image': '/api/v1/images/i/{image_name}/full'}
+
+    async def fake_fetch(base, disc_, image_name):
+        return b'\x89PNG\r\n\x1a\nfake-bytes', 'image/png'
+
+    server._campaign_rag_facts = fake_rag
+    server._campaign_web_facts = fake_web_fail
+    server._campaign_generate_image = fake_image
+    server._invokeai_discover = fake_discover
+    server._invokeai_fetch_bytes = fake_fetch
+    return server, counters
+
+
+async def _campaign_poll(http, cid, want=('ready', 'approved', 'failed')):
+    for _ in range(300):
+        data = await (await http.get(
+            f'/api/campaigns/{cid}')).json()
+        if data['campaign']['status'] in want:
+            return data['campaign']
+        await asyncio.sleep(0.02)
+    raise AssertionError('campaign did not reach a terminal status')
+
+
+async def test_campaign_pipeline_end_to_end_and_approval(db):
+    '''One prompt -> all six phases -> editable preview -> approve ->
+    snapshot preserved through later edits -> duplicate/upload/delete.'''
+    server, counters = await _campaign_stub_server(db)
+    async with TestClient(TestServer(server._app())) as http:
+        created = await http.post('/api/campaigns', json={
+            'prompt': 'Promote our morning yoga batch'})
+        body = await created.json()
+        assert created.status == 200
+        cid = body['campaign']['id']
+
+        camp = await _campaign_poll(http, cid)
+        assert camp['status'] == 'ready'
+        assert all(camp['phases'][p]['status'] == 'completed'
+                   for p in DashboardServer.CAMPAIGN_PHASES)
+        assert camp['phases']['understand']['output']['product'] == \
+            'Morning yoga batch'
+        assert camp['phases']['research']['output']['verified_facts'] == \
+            ['Opens at 6 AM daily']
+        final = camp['final']
+        assert final['headline'] == 'Your Calmest Morning Yet'
+        assert final['cta'] == 'Book your free trial today'
+        assert final['width'] == 768 and final['height'] == 1024
+        assert camp['image_url'].startswith('/api/images/file/')
+        image_id = final['image_id']
+
+        # Edit text only — image must not change.
+        edited = await (await http.post(f'/api/campaigns/{cid}', json={
+            'headline': 'Edited Headline'})).json()
+        assert edited['campaign']['final']['headline'] == 'Edited Headline'
+        assert edited['campaign']['final']['image_id'] == image_id
+
+        # Regenerate image only — text must not change.
+        regen = await (await http.post(
+            f'/api/campaigns/{cid}/image/regenerate', json={
+                'image_prompt': 'A totally new visual concept'})).json()
+        assert regen['campaign']['status'] == 'generating'
+        camp = await _campaign_poll(http, cid)
+        assert camp['final']['headline'] == 'Edited Headline'
+        assert camp['final']['image_prompt'] == 'A totally new visual concept'
+        assert counters['text'] == 1  # text phase never re-ran
+
+        # Approve, then edit — snapshot must preserve the approved version.
+        approved = await (await http.post(
+            f'/api/campaigns/{cid}/approve', json={})).json()
+        assert approved['campaign']['status'] == 'approved'
+        assert approved['campaign']['approved_snapshot']['headline'] == \
+            'Edited Headline'
+        draft = await (await http.post(f'/api/campaigns/{cid}', json={
+            'headline': 'Later Draft Change'})).json()
+        assert draft['campaign']['status'] == 'ready'
+        assert draft['campaign']['approved_snapshot']['headline'] == \
+            'Edited Headline'
+
+        # "Use in broadcast": staging the generated campaign image.
+        staged_gen = await (await http.post(
+            f'/api/campaigns/{cid}/image/stage', json={})).json()
+        assert staged_gen['kind'] == 'photo'
+        assert server._broadcast_media[
+            staged_gen['media_token']]['data'].startswith(b'\x89PNG')
+
+        # Upload a replacement image.
+        tiny_png = ('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8'
+                    'Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=')
+        up = await (await http.post(f'/api/campaigns/{cid}/image/upload',
+                                    json={'filename': 'mine.png',
+                                          'content_type': 'image/png',
+                                          'data': tiny_png})).json()
+        assert up['campaign']['image_url'].endswith('/image-bytes')
+        img_resp = await http.get(up['campaign']['image_url'])
+        assert img_resp.status == 200
+        assert img_resp.content_type == 'image/png'
+        staged_up = await (await http.post(
+            f'/api/campaigns/{cid}/image/stage', json={})).json()
+        assert staged_up['kind'] == 'photo'
+        assert server._broadcast_media[
+            staged_up['media_token']]['data'].startswith(b'\x89PNG')
+
+        # Duplicate drops approval; delete removes it.
+        dup = await (await http.post(
+            f'/api/campaigns/{cid}/duplicate', json={})).json()
+        dup_id = dup['campaign']['id']
+        assert dup_id != cid
+        assert dup['campaign']['approved_snapshot'] is None
+        gone = await http.delete(f'/api/campaigns/{dup_id}')
+        assert gone.status == 200
+
+        listing = await (await http.get('/api/campaigns')).json()
+        assert any(c['id'] == cid for c in listing['campaigns'])
+
+
+async def test_campaign_failed_phase_retry_keeps_successes(db):
+    '''A failed phase marks the campaign failed; retrying it re-runs only
+    that phase onward, keeping earlier outputs (LLM call counts prove it).'''
+    server, counters = await _campaign_stub_server(db, fail_text_once=True)
+    async with TestClient(TestServer(server._app())) as http:
+        created = await (await http.post('/api/campaigns', json={
+            'prompt': 'Promote the yoga batch'})).json()
+        cid = created['campaign']['id']
+        camp = await _campaign_poll(http, cid, want=('failed',))
+        assert camp['phases']['understand']['status'] == 'completed'
+        assert camp['phases']['research']['status'] == 'completed'
+        assert camp['phases']['text']['status'] == 'failed'
+        assert 'model exploded' in camp['phases']['text']['error']
+        assert camp['phases']['image']['status'] == 'pending'
+
+        retried = await (await http.post(
+            f'/api/campaigns/{cid}/retry', json={'phase': 'text'})).json()
+        assert retried['campaign']['status'] == 'generating'
+        camp = await _campaign_poll(http, cid)
+        assert camp['status'] == 'ready'
+        assert counters['understand'] == 1
+        assert counters['research'] == 1
+        assert counters['text'] == 2
+        assert camp['phases']['understand']['output']['audience'] == \
+            'Beginners'
+
+
+async def test_campaign_uses_configured_persona_company_and_language(db):
+    '''Audit: campaign phases must take company details and language from
+    the configured persona settings (MongoDB), never hardcoded values —
+    no baked-in language, company name or facts in the prompts.'''
+    await PersonaStore(db).save_persona({
+        'name': 'Acme Bot', 'language': 'Hindi',
+        'company': {'name': 'Acme Yoga',
+                    'facts': ['First trial class is free']}})
+    server, counters = await _campaign_stub_server(db)
+    async with TestClient(TestServer(server._app())) as http:
+        created = await (await http.post('/api/campaigns', json={
+            'prompt': 'Promote our classes'})).json()
+        camp = await _campaign_poll(http, created['campaign']['id'])
+        assert camp['status'] == 'ready'
+    assert any('Acme Yoga' in u for u in counters['users'])
+    assert any('First trial class is free' in u for u in counters['users'])
+    assert any('in Hindi' in s for s in counters['systems'])
+    assert not any('clear English' in s for s in counters['systems'])
+
+
+def test_dashboard_campaign_ui_present():
+    '''Campaign Studio: create view, phase stepper, preview, saved list.'''
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
+        html = f.read()
+    for marker in ('data-nav="campaigns"', 'render:renderCampaigns',
+                   'renderCampaigns', 'id="campPrompt"',
+                   'What do you want to promote?', 'Generate Campaign',
+                   'id="campPhases"', 'renderCampPhases',
+                   'id="campPreview"', 'campPreviewHtml',
+                   'data-act="camp-generate"', 'data-act="camp-retry"',
+                   'data-act="camp-approve"', 'data-act="camp-save-draft"',
+                   'data-act="camp-image-regen"',
+                   'data-act="camp-saved-open"', 'Saved Campaigns',
+                   'camp-use-btn', 'data-act="camp-use-broadcast"',
+                   'useCampaignInBroadcast', 'campBroadcastText',
+                   'previewCampSaved', 'CAMP_PHASES',
+                   'Understanding Request', 'Final Compilation'):
+        assert marker in html, marker
+
+
+async def test_dashboard_model_test_connection(api, db):
+    '''POST /api/models/test probes an OpenAI-compatible /models endpoint.'''
+    from aiohttp import web
+
+    async def models_ep(request):
+        return web.json_response({'data': [{'id': 'test-model'}]})
+
+    app = web.Application()
+    app.router.add_get('/v1/models', models_ep)
+    async with TestServer(app) as srv:
+        base = str(srv.make_url('/v1')).rstrip('/')
+        ok = await (await api.post('/api/models/test', json={
+            'base_url': base, 'model': 'test-model',
+            'api_key': 'k'})).json()
+        assert ok['connected'] is True and ok['found'] is True
+        missing = await (await api.post('/api/models/test', json={
+            'base_url': base, 'model': 'nope', 'api_key': 'k'})).json()
+        assert missing['connected'] is True and missing['found'] is False
+    down = await (await api.post('/api/models/test', json={
+        'base_url': 'http://127.0.0.1:9/v1', 'model': 'x',
+        'api_key': 'k'})).json()
+    assert down['connected'] is False
+
+
+def test_dashboard_chat_reply_ui_present():
+    '''Dashboard chat: reply button, reply bar, quote and time rendering.'''
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
+        html = f.read()
+    for marker in ('id="replyBar"', 'data-act="chat-reply"', 'chat-reply-cancel',
+                   'chat-quote', 'msg-time', 'payload.reply_to=state.replyTo',
+                   'fmtChatTime', 'visibleChatMessages', 'msg-summary-divider',
+                   'renderUserChat', 'userChatBody', 'user-chat-send', 'userChatInput'):
+        assert marker in html, marker
+
+
+def test_dashboard_studio_creator_ui_present():
+    '''AI Studio chat is a ChatGPT-style thread/composer and Images is a
+    Leonardo/Midjourney-style console + creations grid.'''
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
+        html = f.read()
+    for marker in ('chat-thread', 'chat-empty', 'ce-chip',
+                   'data-act="chat-suggest"', 'data-act="chat-jump"',
+                   'id="chatJump"', 'class="composer"', 'compose-foot',
+                   'Ask anything', 'img-workspace', 'img-console',
+                   'img-feed', 'img-grid', 'img-thumb', 'img-hover',
+                   'img-card-meta', 'img-empty', 'data-act="img-idea"',
+                   'data-act="img-ratio"', 'ratio-chip', 'syncImgRatioChips',
+                   'data-act="img-reuse"', 'makeImageCard',
+                   'id="imgGenBtn"', 'setImgGeneratingUI', 'Creations',
+                   'Generate image'):
+        assert marker in html, marker
+    assert 'class="card chat-card"' in html  # chat card keeps its layout shell
+
+
+def test_dashboard_liquid_glass_ui_present():
+    '''Liquid-glass ambient backdrop + frosted surfaces; the chat card uses
+    the normal glass colours with classic tinted message bubbles.'''
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
+        html = f.read()
+    for marker in ('liquid glass', '.bg::before',
+                   'mix-blend-mode:screen',
+                   'blur(24px) saturate(175%) brightness(.82)',
+                   '.chat-thread .msg .bubble{width:fit-content',
+                   'border-radius:15px 15px 15px 5px',
+                   'background:linear-gradient(135deg,rgba(14,165,233,.28)',
+                   '.chat-body{background:transparent}',
+                   '.chat-thread .msg-time{color:#a8b3cc;opacity:1}',
+                   'prefers-reduced-transparency:reduce'):
+        assert marker in html, marker
+    # ChatGPT-style plain (transparent) bubbles and the dark chat scrim are gone
+    assert 'background:transparent;border-radius:0' not in html
+    assert 'brightness(.72) contrast(1.08)' not in html
+
+
+def test_dashboard_dark_liquid_glass_theme_present():
+    '''Dashboard stays on the dark theme with liquid-glass surfaces:
+    dark variables/ambient, classic bubbles, glassy chat chrome and a
+    shining send button. The light iOS theme is not present.'''
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
+        html = f.read()
+    for marker in ('--bg:#070910', '--text:#eef2ff',
+                   'mix-blend-mode:screen',
+                   'blur(24px) saturate(175%) brightness(.82)',
+                   '.chat-thread .msg .bubble{width:fit-content',
+                   'background:linear-gradient(135deg,rgba(14,165,233,.28)',
+                   'chat chrome: liquid glass head/compose + shining send',
+                   'linear-gradient(180deg,rgba(10,14,24,.45),rgba(8,11,20,.62))',
+                   'animation:sendShine 2.8s ease-in-out infinite',
+                   '@keyframes sendGlow'):
+        assert marker in html, marker
+    assert 'iOS Liquid Glass (light theme)' not in html
+    assert '--text:#1b2740' not in html
+    assert 'mix-blend-mode:normal' not in html
+
+
+async def test_dashboard_chat_shows_full_history_after_compaction(api, db):
+    '''GET /api/chat merges the archive ahead of the compacted live history.'''
+    await db.archive_history(-999, [
+        {'role': 'user', 'content': 'old question',
+         'ts': '2026-12-11T09:00:00+00:00'},
+        {'role': 'assistant', 'content': 'old answer',
+         'ts': '2026-12-11T09:01:00+00:00'}])
+    await db.save_history(-999, [
+        {'role': 'system', 'content': 'sys'},
+        {'role': 'assistant', 'content': '<Conversation summary>: rolled up facts'},
+        {'role': 'user', 'content': 'recent question',
+         'ts': '2026-12-11T10:00:00+00:00'}])
+    data = await (await api.get('/api/chat')).json()
+    texts = [m['text'] for m in data['messages']]
+    assert texts.index('old question') < texts.index('recent question')
+    assert 'old answer' in texts
+    assert any(t.startswith('<Conversation summary>') for t in texts)
+
+
+def test_complete_prompt_example_loads_human_parameters():
+    '''The complete example carries every human-chat control parameter.'''
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
+        html = f.read()
+    for marker in ('Chat style (human-like)', 'Dost ki tarah short, natural chat karo',
+                   'Split long replies into short messages: on',
+                   'Ignore acknowledgements: no', 'Ignore endings: no',
+                   'Mirror the user\'s language naturally: yes'):
+        assert marker in html, marker
+    with open('sirchatalot/dashboard.py', 'r', encoding='utf-8') as f:
+        assert 'split_replies (bool' in f.read()
+    assert 'id="behSplitReplies"' in html
+    assert 'Autosave settings toggles' in html
+
+
+async def test_model_connect_persists_and_preserves_key(api, db):
+    '''Connecting a model persists it and a blank key never overwrites it.'''
+    import json
+
+    from sirchatalot.dashboard import load_overrides
+    body = {'name': 'local', 'model': 'qwen35-9b-mtp',
+            'base_url': 'http://127.0.0.1:18436/v1', 'api_key': 'secret123',
+            'vision': True, 'tools': True,
+            'chat_template_kwargs': {'enable_thinking': False}}
+    response = await api.post('/api/models/connect', json=body)
+    assert response.status == 200
+    data = await (await api.get('/api/models')).json()
+    local = next(m for m in data['models'] if m['name'] == 'local')
+    assert local['model'] == 'qwen35-9b-mtp'
+    assert local['base_url'] == 'http://127.0.0.1:18436/v1'
+    assert local['vision'] is True and local['tools'] is True
+    assert 'api_key' not in local  # credentials are never exposed by the API
+    # Reconnecting from the (key-blank) prefilled form keeps the saved key
+    response = await api.post('/api/models/connect',
+                              json={**body, 'api_key': ''})
+    assert response.status == 200
+    overrides = await load_overrides(db)
+    saved = next(m for m in overrides['models'] if m['name'] == 'local')
+    assert saved['api_key'] == 'secret123'
+    assert saved['vision'] is True
+    # Reconnecting without template kwargs must not wipe them (the form
+    # has no such field; losing enable_thinking=false tripled latency).
+    assert saved['chat_template_kwargs'] == {'enable_thinking': False}
+    json.dumps(overrides)  # persisted payload stays JSON-serializable
+
+    # Renaming the model (same endpoint + model id, new name, blank key)
+    # replaces it in place: the old name must not resurface after a
+    # refresh/restart, the key carries over, and default follows.
+    response = await api.post('/api/models/connect', json={
+        **body, 'name': 'my-qwen', 'api_key': ''})
+    assert response.status == 200
+    data = await (await api.get('/api/models')).json()
+    names = [m['name'] for m in data['models']]
+    assert 'my-qwen' in names and 'local' not in names
+    assert data['default'] == 'my-qwen'
+    overrides = await load_overrides(db)
+    assert [m['name'] for m in overrides['models']] == ['my-qwen']
+    assert overrides['models'][0]['api_key'] == 'secret123'
+    assert overrides['models'][0]['chat_template_kwargs'] == \
+        {'enable_thinking': False}
+    assert overrides['default_model'] == 'my-qwen'
+    # A fresh config + apply_overrides (the restart path) keeps the name.
+    from sirchatalot.dashboard import apply_overrides
+    fresh = make_config()
+    await apply_overrides(fresh, db)
+    fresh_names = [m.name for m in fresh.models]
+    assert 'my-qwen' in fresh_names and 'local' not in fresh_names
+    assert fresh.default_model == 'my-qwen'
+
+
+async def test_private_welcome_claim_render_and_send(db):
+    '''Claim is once-only (atomic stamp), mention rendering escapes names,
+    and disabled config never claims or sends.'''
+    from types import SimpleNamespace
+
+    from sirchatalot import welcome as wm
+    user = SimpleNamespace(id=4242, first_name='A<lex', last_name='Sharma',
+                           username='alex', is_bot=False)
+    assert await wm.claim_private_welcome(db, 4242) is True
+    assert await wm.claim_private_welcome(db, 4242) is False
+
+    text, html_mode = wm.render_welcome_text(
+        'Hi {mention} <b>{first_name}</b>', user=user)
+    assert html_mode
+    assert '<a href="tg://user?id=4242">A&lt;lex</a>' in text
+    assert '<b>A&lt;lex</b>' in text
+    text2, hm2 = wm.render_welcome_text('Hi {first_name} {username}', user=user)
+    assert hm2 is False and text2 == 'Hi A<lex @alex'
+    text3, _ = wm.render_welcome_text(
+        '{group_name} {member_count}', user=user, group_name='G',
+        member_count=128)
+    assert text3 == 'G 128'
+    # Literal \n sequences typed in the dashboard become real line breaks.
+    text4, _ = wm.render_welcome_text(
+        'Line one\\nLine two {first_name}', user=user)
+    assert text4 == 'Line one\nLine two A<lex'
+
+    class FakeBot:
+        def __init__(self):
+            self.sent = []
+
+        async def send_message(self, chat_id, text=None, **kwargs):
+            self.sent.append((chat_id, text, kwargs))
+
+    bot1 = FakeBot()
+    await wm.send_welcome(bot1, 555,
+                          {'text': 'Welcome {first_name}!', 'media': None},
+                          user=user)
+    assert bot1.sent[0][1] == 'Welcome A<lex!' \
+        and bot1.sent[0][2].get('parse_mode') is None
+
+    # Disabled config: no claim, no send, normal chat unaffected.
+    await db.set_setting('private_welcome',
+                         {'enabled': False, 'text': 'Hi!', 'media': None})
+    other = SimpleNamespace(id=777001, first_name='Neo', last_name='',
+                            username='neo', is_bot=False)
+    assert await wm.maybe_send_private_welcome(db, FakeBot(), other) is False
+    doc = await db.collection('users').find_one({'_id': 777001})
+    assert not doc or not doc.get('private_welcome_at')
+
+    # Enabled: first call sends once, second call is claimed already.
+    await db.set_setting('private_welcome',
+                         {'enabled': True, 'text': 'Welcome {first_name}!',
+                          'media': None})
+    bot2 = FakeBot()
+    assert await wm.maybe_send_private_welcome(db, bot2, other) is True
+    assert await wm.maybe_send_private_welcome(db, bot2, other) is False
+    assert len(bot2.sent) == 1 and bot2.sent[0][1] == 'Welcome Neo!'
+
+
+async def test_group_welcome_handler_button_dedupe_and_disabled(monkeypatch, db):
+    '''New-member join sends the per-group welcome with the private-chat
+    button; duplicate joins and disabled groups stay silent.'''
+    from types import SimpleNamespace
+
+    import sirchatalot.tg.handlers as handlers
+    groups = GroupStore(db)
+    services = SimpleNamespace(groups=groups, db=db)
+    monkeypatch.setattr(handlers, 'get_services', lambda context: services)
+    sent = []
+
+    class FakeBot:
+        id = 999
+        username = 'Jazzudi_bot'
+
+        async def send_message(self, chat_id, text=None, **kwargs):
+            sent.append((chat_id, text, kwargs))
+
+        async def get_member_count(self, chat_id):
+            return 42
+
+    async def join_update(user_id, first='Nia'):
+        return SimpleNamespace(
+            effective_chat=SimpleNamespace(
+                id=-100555, title='Test Group', type='supergroup'),
+            chat_member=SimpleNamespace(
+                old_chat_member=SimpleNamespace(status='left'),
+                new_chat_member=SimpleNamespace(
+                    status='member',
+                    user=SimpleNamespace(
+                        id=user_id, first_name=first, last_name='Patel',
+                        username='nia', is_bot=False))),
+            my_chat_member=None)
+
+    context = SimpleNamespace(bot=FakeBot())
+    await db.collection('group_welcomes').update_one(
+        {'_id': '-100555'},
+        {'$set': {'_id': '-100555', 'enabled': True,
+                  'text': 'Welcome {mention} to {group_name}! Members: {member_count}',
+                  'button_label': 'Jazmin se baat kro 💬', 'media': None}},
+        upsert=True)
+    await handlers.chat_member(await join_update(3131), context)
+    assert len(sent) == 1
+    chat_id, text, kwargs = sent[0]
+    assert chat_id == -100555 and 'Test Group' in text and '42' in text
+    assert kwargs.get('parse_mode') == 'HTML'
+    button = kwargs['reply_markup'].inline_keyboard[0][0]
+    assert button.text == 'Jazmin se baat kro 💬'
+    assert button.url == 'https://t.me/Jazzudi_bot?start=welcome_100555'
+
+    # Duplicate delivery of the same join: no second welcome.
+    await handlers.chat_member(await join_update(3131), context)
+    assert len(sent) == 1
+
+    # Disabled for this group: silent even for a different new member.
+    await db.collection('group_welcomes').update_one(
+        {'_id': '-100555'}, {'$set': {'enabled': False}})
+    await handlers.chat_member(await join_update(3132, 'Ravi'), context)
+    assert len(sent) == 1
+
+
+async def test_group_welcome_hardened_paths(db, monkeypatch):
+    '''Hardened join paths: restricted-outsiders joining count as joins,
+    restricted-insiders (unmute) do not, the new_chat_members service
+    message welcomes too, a failing ensure_group never blocks the
+    welcome, and a failed send clears dedupe so the sibling path retries.'''
+    from types import SimpleNamespace
+
+    import sirchatalot.tg.handlers as handlers
+    import sirchatalot.welcome as welcome_mod
+    CHAT = -100777
+    groups = GroupStore(db)
+    services = SimpleNamespace(groups=groups, db=db)
+    monkeypatch.setattr(handlers, 'get_services', lambda context: services)
+    await db.collection('group_welcomes').update_one(
+        {'_id': str(CHAT)},
+        {'$set': {'_id': str(CHAT), 'enabled': True,
+                  'text': 'Welcome {mention} to {group_name}!',
+                  'button_label': 'Jazmin se baat kro 💬', 'media': None}},
+        upsert=True)
+
+    def mk_user(uid, first='Nia'):
+        return SimpleNamespace(id=uid, first_name=first, last_name='P',
+                               username='u%d' % uid, is_bot=False)
+
+    class FakeBot:
+        id = 999
+        username = 'Jazzudi_bot'
+        fail = False
+
+        def __init__(self):
+            self.sent = []
+
+        async def send_message(self, chat_id, text=None, **kwargs):
+            if self.fail:
+                raise RuntimeError('network down')
+            self.sent.append((chat_id, text, kwargs))
+
+        async def get_member_count(self, chat_id):
+            return 7
+
+    def join_update(user, old='left', old_is_member=None):
+        old_cm = SimpleNamespace(status=old)
+        if old_is_member is not None:
+            old_cm.is_member = old_is_member
+        return SimpleNamespace(
+            effective_chat=SimpleNamespace(
+                id=CHAT, title='T Group', type='supergroup'),
+            chat_member=SimpleNamespace(
+                old_chat_member=old_cm,
+                new_chat_member=SimpleNamespace(status='member', user=user)),
+            my_chat_member=None)
+
+    context = SimpleNamespace(bot=FakeBot())
+
+    # restricted outsider (is_member False) -> member IS a join.
+    await handlers.chat_member(
+        join_update(mk_user(4141), old='restricted', old_is_member=False), context)
+    assert len(context.bot.sent) == 1
+
+    # restricted insider (is_member True) unmuted -> NOT a join, silent.
+    await handlers.chat_member(
+        join_update(mk_user(4242), old='restricted', old_is_member=True), context)
+    assert len(context.bot.sent) == 1
+
+    # Service-message path welcomes a freshly added member.
+    svc_update = SimpleNamespace(
+        effective_chat=SimpleNamespace(
+            id=CHAT, title='T Group', type='supergroup'),
+        effective_message=SimpleNamespace(new_chat_members=[mk_user(4343)]))
+    await handlers.group_new_members(svc_update, context)
+    assert len(context.bot.sent) == 2
+
+    # ensure_group exploding (DB hiccup) must not block the welcome.
+    async def boom(*a, **k):
+        raise RuntimeError('db down')
+    monkeypatch.setattr(groups, 'ensure_group', boom)
+    await handlers.chat_member(join_update(mk_user(4444)), context)
+    assert len(context.bot.sent) == 3
+    monkeypatch.undo()
+    monkeypatch.setattr(handlers, 'get_services', lambda context: services)
+
+    # Failed send: dedupe cleared, immediate retry via the other path works.
+    welcome_mod.forget_group_join(CHAT, 4545)
+    context.bot.fail = True
+    await handlers.chat_member(join_update(mk_user(4545)), context)
+    assert len(context.bot.sent) == 3
+    context.bot.fail = False
+    svc2 = SimpleNamespace(
+        effective_chat=SimpleNamespace(
+            id=CHAT, title='T Group', type='supergroup'),
+        effective_message=SimpleNamespace(new_chat_members=[mk_user(4545)]))
+    await handlers.group_new_members(svc2, context)
+    assert len(context.bot.sent) == 4
+
+
+async def test_private_welcome_on_start_sends_media_with_caption(db):
+    '''/start with configured media: ONE attached message (media +
+    caption), no separate text reply; without media, text-only path.'''
+    import base64
+
+    from sirchatalot.commands import CommandContext
+    center, persona, groups, cfg = make_center(db)
+    tiny = base64.b64encode(b'\x89PNG\r\n\x1a\nfake').decode()
+    await db.set_setting('private_welcome', {
+        'enabled': True, 'text': 'Welcome {first_name}!',
+        'media': {'filename': 'w.png', 'content_type': 'image/png',
+                  'data': tiny}})
+    sent = []
+
+    class FakeBot:
+        async def send_photo(self, chat_id, photo=None, caption=None,
+                             **kwargs):
+            sent.append((chat_id, caption, kwargs))
+
+    ctx = CommandContext(
+        actor_id=606060, actor_name='Testy User', username='testy',
+        chat_type='private', bot=FakeBot())
+    result = await center._private_welcome_on_start(ctx)
+    assert result is None  # fully delivered; caller sends nothing else
+    assert len(sent) == 1
+    assert sent[0][0] == 606060 and sent[0][1] == 'Welcome Testy!'
+
+    # Second /start: welcome is re-sent (explicit action), still as one
+    # media+caption message; the stamp only dedupes regular messages.
+    assert await center._private_welcome_on_start(ctx) is None
+    assert len(sent) == 2
+    doc = await db.collection('users').find_one({'_id': 606060})
+    assert doc and doc.get('private_welcome_at')
+
+    # No media configured: rendered text is returned, nothing sent.
+    sent.clear()
+    await db.set_setting('private_welcome', {
+        'enabled': True, 'text': 'Hello {first_name}', 'media': None})
+    ctx2 = CommandContext(
+        actor_id=707070, actor_name='Nia Patel', username='nia',
+        chat_type='private', bot=FakeBot())
+    assert await center._private_welcome_on_start(ctx2) == 'Hello Nia'
+    assert sent == []
+
+
+async def test_dashboard_welcome_endpoints(api, db):
+    '''Private/group welcome config persists, media round-trips, partial
+    saves do not clear media, and bad media is rejected.'''
+    tiny_png = ('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8'
+                'Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=')
+    body = await (await api.get('/api/welcome/private')).json()
+    assert body['enabled'] is False and body['has_media'] is False
+
+    resp = await api.post('/api/welcome/private', json={
+        'enabled': True, 'text': 'Hi {first_name}',
+        'media': {'filename': 'w.png', 'content_type': 'image/png',
+                  'data': tiny_png}})
+    saved = await resp.json()
+    assert resp.status == 200 and saved['enabled'] is True
+    assert saved['has_media'] is True and saved['media_filename'] == 'w.png'
+    media_resp = await api.get('/api/welcome/private/media')
+    assert media_resp.status == 200
+    assert media_resp.content_type == 'image/png'
+    assert (await media_resp.read()).startswith(b'\x89PNG')
+
+    # Partial save without media keeps the saved media.
+    resp = await api.post('/api/welcome/private', json={
+        'enabled': True, 'text': 'Changed text'})
+    assert (await resp.json())['has_media'] is True
+    # Explicit clear removes it.
+    resp = await api.post('/api/welcome/private', json={
+        'enabled': True, 'text': 'Changed text', 'clear_media': True})
+    assert (await resp.json())['has_media'] is False
+
+    bad = await api.post('/api/welcome/private', json={
+        'enabled': True, 'text': 'x',
+        'media': {'filename': 'bad.png', 'data': '!!!not-base64!!!'}})
+    assert bad.status == 400
+
+    resp = await api.post('/api/welcome/group', json={
+        'chat_id': '-100555', 'enabled': True, 'text': 'Welcome!',
+        'button_label': 'Chat now'})
+    saved = await resp.json()
+    assert saved['button_label'] == 'Chat now' and saved['enabled'] is True
+    got = await (await api.get(
+        '/api/welcome/group?chat_id=-100555')).json()
+    assert got['text'] == 'Welcome!' and got['button_label'] == 'Chat now'
+    missing = await api.get('/api/welcome/group')
+    assert missing.status == 400
+
+
+async def test_broadcast_expired_staged_media_fails_clearly(api, db):
+    '''A staged-media token that no longer exists (bot restarted / staging
+    expired) must fail with one clear message instead of a photo-kind
+    broadcast with no media failing cryptically on every target.'''
+    resp = await api.post('/api/broadcasts', json={
+        'kind': 'photo', 'text': 'hello', 'media_token': 'deadbeefdeadbeef',
+        'group_ids': ['-1006067128187']})
+    body = await resp.json()
+    assert resp.status == 400
+    assert 'expired' in body['error']
+
+    from sirchatalot.broadcasts import BroadcastService
+    center, persona, groups, cfg = make_center(db)
+    svc = BroadcastService(db, groups, center, bot=object())
+    result = await svc.send(
+        actor_id=999, kind='photo', text='x', group_ids=['-1006067128187'],
+        media=None)
+    assert result['ok'] is False and 'Media is required' in result['error']
+
+
+async def test_quick_reply_matching_rotation_and_cooldown(db):
+    '''Fuzzy Hinglish matching hits, variants rotate (never the same one
+    twice in a row), and the per-user cooldown falls through to AI.'''
+    from datetime import datetime, timedelta, timezone
+
+    from sirchatalot import quick_replies as qm
+    await db.collection(qm.COLLECTION).insert_one({
+        '_id': 'e1', 'triggers': ['what is the price'],
+        'variants': ['Price is Rs 999, {first_name}.',
+                     'Sure! The price is Rs 999.'],
+        'status': 'approved', 'enabled': True, 'priority': 0,
+        'usage_count': 0})
+    await db.collection(qm.COLLECTION).insert_one({
+        '_id': 'e2', 'triggers': ['what is the timing'],
+        'variants': ['We open at 9 AM.'], 'status': 'draft',
+        'enabled': True, 'priority': 0, 'usage_count': 0})
+    assert qm.score_match('What is the price?', ['what is the price']) == 100
+    assert qm.score_match('bhai price kya hai', ['what is the price']) >= 60
+    assert qm.score_match('random cricket score', ['what is the price']) < 60
+
+    first = await qm.match_reply(db, 'bhai price kya hai', user_id=111)
+    assert first in ('Price is Rs 999, dost.', 'Sure! The price is Rs 999.')
+    # Cooldown: same user again within the window -> AI takes over.
+    assert await qm.match_reply(db, 'what is the price', user_id=111) is None
+    # Draft entries never match.
+    assert await qm.match_reply(db, 'what is the timing', user_id=222) is None
+    # Rotation: clear cooldown, next pick must differ from the last used.
+    usage = await db.collection(qm.USAGE_COLLECTION).find_one(
+        {'_id': 'e1:111'})
+    await db.collection(qm.USAGE_COLLECTION).update_one(
+        {'_id': 'e1:111'},
+        {'$set': {'last_used_at': datetime.now(timezone.utc)
+                  - timedelta(hours=1)}})
+    second = await qm.match_reply(db, 'what is the price', user_id=111)
+    assert second is not None and second != first
+
+
+async def test_quick_reply_process_text_instant_path(db):
+    '''A matching question answers instantly from the approved entry —
+    the LLM script is only consumed after the cooldown kicks in.'''
+    from sirchatalot import quick_replies as qm
+    from tests.test_agent import text_result
+    await db.collection(qm.COLLECTION).insert_one({
+        '_id': 'e1', 'triggers': ['price kya hai'],
+        'variants': ['Price sirf Rs 999 hai.'], 'status': 'approved',
+        'enabled': True, 'priority': 0, 'usage_count': 0})
+    manager, registry = make_manager(
+        db, [text_result('LLM ANSWER')], persona=PersonaStore(db))
+    outcome = await manager.process_text(424242, 'bhai price kya hai?')
+    assert outcome.text == 'Price sirf Rs 999 hai.'
+    # Cooldown: same question again falls through to the LLM.
+    outcome2 = await manager.process_text(424242, 'price kya hai?')
+    assert outcome2.text == 'LLM ANSWER'
+    # RAG-grounded turns still get the approved instant answer.
+    outcome3 = await manager.process_text(
+        515151, 'price kya hai?', rag_grounded=True)
+    assert outcome3.text == 'Price sirf Rs 999 hai.'
+
+    # Everywhere: Bot Behaviour OFF still fires quick replies (they are
+    # curated content, not persona prompt), and retry rotates through
+    # the same instant path once the cooldown has passed.
+    from datetime import datetime, timedelta, timezone
+    manager2, _ = make_manager(
+        db, [text_result('LLM2')], persona=PersonaStore(db))
+    off = await manager2.process_text(
+        626262, 'price kya hai?', behaviour_enabled=False)
+    assert off.text == 'Price sirf Rs 999 hai.'
+    retried = await manager2.retry(626262)
+    assert retried.text == 'LLM2'  # cooldown -> fresh AI answer
+    await db.collection(qm.USAGE_COLLECTION).update_one(
+        {'_id': 'e1:626262'},
+        {'$set': {'last_used_at': datetime.now(timezone.utc)
+                  - timedelta(hours=1)}})
+    retried2 = await manager2.retry(626262)
+    assert retried2.text == 'Price sirf Rs 999 hai.'
+
+
+async def test_quick_reply_suggestions_from_history(db):
+    '''Frequent questions in history become draft suggestions seeded from
+    the actual past answers; re-running does not duplicate them.'''
+    from sirchatalot import quick_replies as qm
+    msgs = []
+    for _ in range(2):
+        msgs += [{'role': 'user', 'content': 'What is the price?'},
+                 {'role': 'assistant', 'content': 'The price is Rs 999.'}]
+    msgs += [{'role': 'user', 'content': 'what is the price please'},
+             {'role': 'assistant', 'content': 'Rs 999 only, sir.'}]
+    await db.collection('chat_history').insert_one(
+        {'_id': 555, 'messages': msgs})
+    created = await qm.suggest_from_history(db)
+    assert len(created) == 1
+    draft = created[0]
+    assert draft['status'] == 'draft' and draft['source_count'] >= 3
+    assert any('price' in t.casefold() for t in draft['triggers'])
+    assert 'The price is Rs 999.' in draft['variants']
+    assert await qm.suggest_from_history(db) == []
+
+
+async def test_dashboard_quick_reply_endpoints(api, db):
+    '''Create/list/approve/toggle/update/delete round-trip via the API.'''
+    bad = await api.post('/api/quick-replies', json={
+        'triggers': ['price?'], 'variants': []})
+    assert bad.status == 400
+
+    resp = await api.post('/api/quick-replies', json={
+        'triggers': ['price kya hai'], 'variants': ['Rs 999 hai.'],
+        'category': 'pricing', 'status': 'draft'})
+    created = await resp.json()
+    assert resp.status == 200 and created['reply']['status'] == 'draft'
+    rid = created['reply']['id']
+
+    listing = await (await api.get('/api/quick-replies')).json()
+    assert [r['id'] for r in listing['replies']] == [rid]
+
+    approved = await (await api.post(
+        f'/api/quick-replies/{rid}/approve', json={})).json()
+    assert approved['reply']['status'] == 'approved'
+    assert approved['reply']['enabled'] is True
+
+    toggled = await (await api.post(
+        f'/api/quick-replies/{rid}/toggle', json={'enabled': False})).json()
+    assert toggled['reply']['enabled'] is False
+
+    updated = await (await api.post(f'/api/quick-replies/{rid}', json={
+        'variants': ['Rs 999 hai, {first_name}!', 'Bilkul Rs 999.']})).json()
+    assert updated['reply']['variants'] == ['Rs 999 hai, {first_name}!',
+                                            'Bilkul Rs 999.']
+    assert updated['reply']['category'] == 'pricing'
+
+    deleted = await api.delete(f'/api/quick-replies/{rid}')
+    assert deleted.status == 200
+    listing = await (await api.get('/api/quick-replies')).json()
+    assert listing['replies'] == []
+
+
+def test_group_mode_all_except_admins():
+    '''New reply mode: everyone gets a response except group admins;
+    normalize accepts the mode and other modes are unchanged.'''
+    from sirchatalot.groups import GroupStore, normalize_settings
+    assert normalize_settings(
+        {'group_mode': 'all_except_admins'})['group_mode'] == \
+        'all_except_admins'
+    should = GroupStore.should_reply
+    exc = {'group_mode': 'all_except_admins'}
+    assert should('hello everyone', exc, is_admin=False) is True
+    assert should('hello everyone', exc, is_admin=True) is False
+    assert should('hello everyone', {'group_mode': 'all'},
+                  is_admin=True) is True
+    assert should('hello everyone', {'group_mode': 'mentions'},
+                  is_admin=True) is False
+    assert should('@bot hello', {'group_mode': 'mentions'},
+                  is_admin=True, mentioned=True) is True
+
+
+async def test_group_rag_grounding_uses_group_owner(db):
+    '''Group turns retrieve RAG chunks as owner 'group:<id>' so only this
+    group's knowledge (+ common) is searched.'''
+    from types import SimpleNamespace
+
+    from sirchatalot.persona import PersonaStore
+    from tests.test_agent import text_result
+    calls = []
+
+    class StubRag:
+        async def semantic_search(self, text, user_id=None, n_results=None,
+                                  **kwargs):
+            calls.append(user_id)
+            return [SimpleNamespace(document='Group fact 42',
+                                    filename='transcript.txt',
+                                    distance=0.1)]
+
+    manager, _reg = make_manager(
+        db, [text_result('grounded answer')], persona=PersonaStore(db))
+    manager.files_rag = StubRag()
+    outcome = await manager.process_text(
+        111, 'what is the group fact?', scope='group:-100999',
+        rag_grounded=True)
+    assert outcome.text == 'grounded answer'
+    assert calls and all(c == 'group:-100999' for c in calls)
+
+
+async def test_group_transcript_capture_flushes_to_rag_index(db):
+    '''Group messages buffer per group and flush into a RAG-indexed
+    transcript doc owned by that group.'''
+    from types import SimpleNamespace
+
+    import sirchatalot.tg.handlers as handlers
+    processed = []
+
+    class StubRag:
+        async def process_text(self, text, user_id=None, filename=None):
+            processed.append((user_id, filename, text))
+            return True
+
+    services = SimpleNamespace(db=db, files_rag=StubRag())
+    chat = SimpleNamespace(id=-100777)
+    sender = SimpleNamespace(id=3131, first_name='Asha', username='asha')
+    for i in range(20):
+        await handlers._capture_group_message(
+            services, chat, sender, f'hello {i}')
+    assert len(processed) == 1
+    owner, filename, text = processed[0]
+    assert owner == 'group:-100777' and filename == 'transcript.txt'
+    assert 'Asha: hello 0' in text and 'Asha: hello 19' in text
+    blob = await db.get_document('group:-100777', 'transcript.txt')
+    assert blob and b'hello 19' in blob
+
+
+async def test_users_list_includes_group_member_ids(api, db):
+    '''Everyone the bot has seen — including group-only members who never
+    opened a private chat — appears in the Audience users list.'''
+    await db.collection('groups').insert_one({
+        '_id': '-100999000', 'chat_id': '-100999000', 'title': 'T',
+        'status': 'active', 'settings': {}, 'owner_ids': [],
+        'member_ids': [555001, 555002]})
+    users = await (await api.get('/api/users')).json()
+    ids = {u['id'] for u in users['users']}
+    assert '555001' in ids and '555002' in ids
+    by_id = {u['id']: u for u in users['users']}
+    assert by_id['555001']['name'] == 'User 555001'
+    # Group-only members are flagged can_dm=False until they open a
+    # private chat (private history), after which DM becomes possible.
+    assert by_id['555001']['can_dm'] is False
+    await db.save_history(555001, [{'role': 'user', 'content': 'hi'}])
+    users = await (await api.get('/api/users')).json()
+    by_id = {u['id']: u for u in users['users']}
+    assert by_id['555001']['can_dm'] is True
+
+
+async def test_broadcast_media_token_survives_failed_send(db):
+    '''Staged media token is only consumed after a successful send, so a
+    failed broadcast (e.g. network down) can be retried as-is.'''
+    import time as _time
+
+    from sirchatalot.dashboard import DashboardServer
+    cfg = make_config(telegram={'token': 't', 'admin_id': 999})
+    application = FakeApplication()
+    server = DashboardServer(db, cfg, application)
+    await GroupStore(db).register('-100999000', title='T', verified=True)
+    token = 'tok123'
+    server._broadcast_media[token] = {
+        'data': b'PNGDATA', 'filename': 'x.png',
+        'content_type': 'image/png', 'kind': 'photo', 'ts': _time.monotonic()}
+    bot = application.bot
+    original = bot.send_photo
+
+    async def failing(**kwargs):
+        raise RuntimeError('network down')
+
+    bot.send_photo = failing
+    async with TestClient(TestServer(server._app())) as http:
+        resp = await http.post('/api/broadcasts', json={
+            'kind': 'photo', 'text': 'hi', 'media_token': token,
+            'group_ids': ['-100999000'], 'audience': 'groups'})
+        body = await resp.json()
+        assert body['failed'] == 1 and body['sent'] == 0
+        assert token in server._broadcast_media  # retained for retry
+
+        # Partial delivery (1 sent / 1 failed): token still retained so
+        # the failed target can be resent with the same attachment.
+        await GroupStore(db).register('-100999001', title='B', verified=True)
+
+        async def selective(chat_id=None, **kwargs):
+            if str(chat_id) == '-100999000':
+                raise RuntimeError('down for A')
+            return await original(**kwargs)
+
+        bot.send_photo = selective
+        resp = await http.post('/api/broadcasts', json={
+            'kind': 'photo', 'text': 'hi', 'media_token': token,
+            'group_ids': ['-100999000', '-100999001'], 'audience': 'groups'})
+        body = await resp.json()
+        assert body['sent'] == 1 and body['failed'] == 1
+        assert token in server._broadcast_media
+
+        bot.send_photo = original
+        resp = await http.post('/api/broadcasts', json={
+            'kind': 'photo', 'text': 'hi', 'media_token': token,
+            'group_ids': ['-100999000'], 'audience': 'groups'})
+        body = await resp.json()
+        assert body['sent'] == 1
+        assert token not in server._broadcast_media  # consumed on success
+
+
+async def test_send_with_retry_network_backoff(monkeypatch):
+    '''Transient NetworkError retries with backoff; timeouts never retry
+    (the message may already have been delivered).'''
+    import sirchatalot.broadcasts as bc
+    from telegram.error import NetworkError, TimedOut
+    delays = []
+
+    async def fake_sleep(seconds):
+        delays.append(seconds)
+
+    monkeypatch.setattr(bc.asyncio, 'sleep', fake_sleep)
+    center_svc = bc.BroadcastService.__new__(bc.BroadcastService)
+    attempts = {'n': 0}
+
+    async def flaky(**kwargs):
+        attempts['n'] += 1
+        if attempts['n'] < 3:
+            raise NetworkError('dns failed')
+        return 'sent-ok'
+
+    assert await center_svc._send_with_retry(flaky, {}) == 'sent-ok'
+    assert attempts['n'] == 3 and delays == [2, 5]
+
+    attempts['n'] = 0
+
+    async def slow(**kwargs):
+        attempts['n'] += 1
+        raise TimedOut('too slow')
+
+    try:
+        await center_svc._send_with_retry(slow, {})
+        raise AssertionError('TimedOut must propagate')
+    except TimedOut:
+        pass
+    assert attempts['n'] == 1
+
+
+async def test_broadcast_jitter_between_targets(db, monkeypatch):
+    '''Consecutive broadcast sends are paced by a random jitter delay
+    (not before the first send), keeping delivery smooth.'''
+    from types import SimpleNamespace
+
+    import sirchatalot.broadcasts as bc
+    delays = []
+
+    async def fake_sleep(seconds):
+        delays.append(seconds)
+
+    monkeypatch.setattr(bc.asyncio, 'sleep', fake_sleep)
+    center, persona, groups, cfg = make_center(db)
+    await groups.register('-100999000', title='T', verified=True)
+    sent = []
+
+    class FakeBot:
+        async def send_message(self, chat_id=None, text=None, **kwargs):
+            sent.append(chat_id)
+            return SimpleNamespace(message_id=1)
+
+    svc = bc.BroadcastService(db, groups, center, FakeBot())
+    result = await svc.send(
+        actor_id=999, kind='text', text='hi',
+        group_ids=['-100999000'], user_ids=[777001, 777002], audience='all')
+    assert result['sent'] == 3 and result['failed'] == 0
+    assert sent == [-100999000, 777001, 777002]
+    assert len(delays) == 2
+    assert all(bc.BROADCAST_JITTER_MIN_SECONDS <= d
+               <= bc.BROADCAST_JITTER_MAX_SECONDS for d in delays)
+
+
+async def test_broadcast_progress_callback(db, monkeypatch):
+    '''on_progress fires after every target with cumulative counts and a
+    total known upfront (drives the Send-button progress bar).'''
+    from types import SimpleNamespace
+
+    import sirchatalot.broadcasts as bc
+
+    async def _sleep_noop(seconds):
+        return None
+
+    monkeypatch.setattr(bc.asyncio, 'sleep', _sleep_noop)
+    center, persona, groups, cfg = make_center(db)
+    await groups.register('-100999000', title='T', verified=True)
+
+    class FakeBot:
+        async def send_message(self, chat_id=None, text=None, **kwargs):
+            return SimpleNamespace(message_id=1)
+
+    events = []
+
+    async def on_progress(payload):
+        events.append(payload)
+
+    svc = bc.BroadcastService(db, groups, center, FakeBot())
+    result = await svc.send(
+        actor_id=999, kind='text', text='hi',
+        group_ids=['-100999000'], user_ids=[777001], audience='all',
+        on_progress=on_progress)
+    assert result['sent'] == 2 and result['failed'] == 0
+    assert [e['done'] for e in events] == [1, 2]
+    assert [e['total'] for e in events] == [2, 2]
+    assert [e['sent'] for e in events] == [1, 2]
+    assert events[-1]['ok'] is True
+
+
+async def test_broadcast_stream_endpoint(api):
+    '''POST /api/broadcasts/stream emits NDJSON progress lines followed
+    by the final result; validation errors stay plain JSON.'''
+    import json as _json
+    await api.post('/api/groups', json={'chat_id': '-100', 'title': 'A'})
+    resp = await api.post('/api/broadcasts/stream', json={
+        'actor_id': 999, 'kind': 'text', 'text': 'Hello groups',
+        'group_ids': ['-100']})
+    assert resp.status == 200
+    lines = [ln for ln in (await resp.text()).splitlines() if ln.strip()]
+    events = [_json.loads(ln) for ln in lines]
+    assert events[0]['type'] == 'progress'
+    assert events[0]['done'] == 1 and events[0]['total'] == 1
+    assert events[-1]['type'] == 'result'
+    assert events[-1]['result']['sent'] == 1
+    assert events[-1]['result']['failed'] == 0
+
+    bad = await api.post('/api/broadcasts/stream', json={
+        'kind': 'photo', 'text': 'x', 'media_token': 'deadbeefdeadbeef',
+        'group_ids': ['-100']})
+    assert bad.status == 400
+    assert 'expired' in (await bad.json())['error']
+
+
+def test_broadcast_sidebar_section_present():
+    '''Broadcast is its own sidebar section reusing the studio composer
+    (no stale alias redirecting #broadcast to the studio).'''
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
+        html = f.read()
+    for marker in ('data-nav="broadcast"', 'render:renderBroadcast',
+                   'async function renderBroadcast', 'bc-page',
+                   "querySelector('#bcOverlay .bc-modal')"):
+        assert marker in html, marker
+    assert "broadcast:'studio'" not in html
+    # No recipient is pre-selected in the composer any more.
+    assert '_seeded' not in html
+    assert 'bc.groups.add(String(g.chat_id))' not in html
+    # The whole composer form survives a page refresh (localStorage).
+    for marker in ('BC_FORM_KEY', 'saveBcForm', 'loadBcForm',
+                   'applyBcFormDom', '_bcFormLoaded',
+                   'if(!num(r.failed))',
+                   'postBroadcastStream', 'setBcProgress',
+                   'bc-progress-fill', '/api/broadcasts/stream',
+                   'bc-resend-failed', 'Resend to', 'bcErrorLabel',
+                   'performBroadcast'):
+        assert marker in html, marker
+
+
+async def test_group_tag_user_endpoint(api, db):
+    '''Tagging a member sends one group message mentioning them with a
+    "Bot start karo" deep-link button; bad input fails cleanly.'''
+    await api.post('/api/groups', json={'chat_id': '-100999000', 'title': 'T'})
+    await db.set_user_identity(3131, 'Nia Patel', 'nia')
+    api.fake_bot.username = 'Jazzudi_bot'
+    resp = await api.post('/api/groups/-100999000/tag-user', json={
+        'user_id': '3131', 'text': 'Hi {first_name}, bot start karo!'})
+    assert resp.status == 200
+    calls = [kw for kind, kw in api.moderation_calls if kind == 'send_message']
+    assert calls and calls[-1]['chat_id'] == -100999000
+    assert 'Nia' in calls[-1]['text']
+    button = calls[-1]['reply_markup'].inline_keyboard[0][0]
+    assert button.text == 'Bot start karo 💬'
+    assert button.url == 'https://t.me/Jazzudi_bot?start=dm_3131'
+
+    bad = await api.post('/api/groups/-100999000/tag-user', json={
+        'user_id': '3131', 'text': ''})
+    assert bad.status == 400
+    missing = await api.post('/api/groups/-100888000/tag-user', json={
+        'user_id': '3131', 'text': 'hello'})
+    assert missing.status == 404
+
+
+async def test_group_tag_all_endpoint(api, db):
+    '''Tag-all sends ONE message mentioning every known member (bot itself
+    excluded) with the card's inline button; without {mention} the
+    mentions are prefixed; bad input fails cleanly.'''
+    await api.post('/api/groups', json={'chat_id': '-100999111', 'title': 'TagAll Group'})
+    await db.set_user_identity(5151, 'Nia Patel', 'nia')
+    await db.set_user_identity(5252, 'Ravi Kumar', 'ravi')
+    await db.collection('groups').update_one(
+        {'_id': '-100999111'},
+        {'$set': {'member_ids': [5151, 5252, 999, 5151]}})
+    api.fake_bot.username = 'Jazzudi_bot'
+    api.fake_bot.id = 999
+    resp = await api.post('/api/groups/-100999111/tag-all', json={
+        'text': 'Welcome {mention} to {group_name}! Members: {member_count}',
+        'button_label': 'Jazmin se baat kro 💬'})
+    assert resp.status == 200
+    body = await resp.json()
+    assert body['tagged'] == 2 and body['messages'] == 1
+    calls = [kw for kind, kw in api.moderation_calls if kind == 'send_message']
+    assert calls and calls[-1]['chat_id'] == -100999111
+    text = calls[-1]['text']
+    assert '<a href="tg://user?id=5151">Nia Patel</a>' in text
+    assert '<a href="tg://user?id=5252">Ravi Kumar</a>' in text
+    assert 'TagAll Group' in text and 'Members: 2' in text
+    assert calls[-1]['parse_mode'] == 'HTML'
+    button = calls[-1]['reply_markup'].inline_keyboard[0][0]
+    assert button.text == 'Jazmin se baat kro 💬'
+    assert button.url == 'https://t.me/Jazzudi_bot?start=welcome_100999111'
+
+    # No {mention} in template: mentions are prefixed in plain mode.
+    resp2 = await api.post('/api/groups/-100999111/tag-all', json={
+        'text': 'Hello sabko!', 'button_label': 'Start karo'})
+    assert resp2.status == 200
+    calls = [kw for kind, kw in api.moderation_calls if kind == 'send_message']
+    assert calls[-1]['text'].startswith('@nia, @ravi')
+    assert 'Hello sabko!' in calls[-1]['text']
+    assert calls[-1]['parse_mode'] is None
+
+    bad = await api.post('/api/groups/-100999111/tag-all', json={'text': ''})
+    assert bad.status == 400
+    missing = await api.post('/api/groups/-100888111/tag-all', json={
+        'text': 'hello'})
+    assert missing.status == 404
+    await api.post('/api/groups', json={'chat_id': '-100999222', 'title': 'Empty'})
+    empty = await api.post('/api/groups/-100999222/tag-all', json={
+        'text': 'hello {mention}'})
+    assert empty.status == 400
+
+
+async def test_group_tag_all_chunks_large_groups(api, db):
+    '''200 members cannot fit Telegram's 4096-char message limit, so
+    tag-all splits into multiple templated messages (each <=4096, each
+    with the button) and still tags everyone exactly once.'''
+    await api.post('/api/groups', json={'chat_id': '-100999333', 'title': 'Big'})
+    ids = list(range(2000001, 2000201))
+    await db.collection('groups').update_one(
+        {'_id': '-100999333'}, {'$set': {'member_ids': ids}})
+    api.fake_bot.username = 'Jazzudi_bot'
+    resp = await api.post('/api/groups/-100999333/tag-all', json={
+        'text': 'Welcome {mention} to {group_name}!',
+        'button_label': 'Jazmin se baat kro 💬'})
+    assert resp.status == 200
+    body = await resp.json()
+    assert body['tagged'] == 200 and body['messages'] > 1
+    calls = [kw for kind, kw in api.moderation_calls if kind == 'send_message']
+    assert len(calls) == body['messages']
+    assert all(len(kw['text']) <= 4096 for kw in calls)
+    assert sum(kw['text'].count('tg://user?id=') for kw in calls) == 200
+    for kw in calls:
+        button = kw['reply_markup'].inline_keyboard[0][0]
+        assert button.url == 'https://t.me/Jazzudi_bot?start=welcome_100999333'
+
+
+async def test_mtproto_settings_and_group_sync(api, db, monkeypatch):
+    '''MTProto credentials save partially and the hash is never returned;
+    sync merges the full participant list (bots excluded, identities
+    recorded) and unconfigured sync fails with a clear message.'''
+    from sirchatalot.dashboard import DashboardServer
+    saved = await api.post('/api/settings/mtproto', json={
+        'api_id': '12345', 'api_hash': 'topsecret'})
+    assert saved.status == 200
+    body = await saved.json()
+    assert body['api_id'] == '12345' and body['api_hash_configured'] is True
+    assert 'topsecret' not in str(body)
+    got = await (await api.get('/api/settings/mtproto')).json()
+    assert got['api_hash_configured'] is True and 'topsecret' not in str(got)
+    # Partial save without a hash keeps the saved one.
+    await api.post('/api/settings/mtproto', json={'api_id': '999'})
+    got = await (await api.get('/api/settings/mtproto')).json()
+    assert got['api_id'] == '999' and got['api_hash_configured'] is True
+
+    async def fake_participants(self, chat_id, api_id, api_hash, bot_token):
+        assert api_hash == 'topsecret'
+        return [
+            {'id': 111, 'first_name': 'Old', 'last_name': 'Member',
+             'username': 'old', 'is_bot': False},
+            {'id': 222, 'first_name': 'New', 'last_name': 'Person',
+             'username': 'newp', 'is_bot': False},
+            {'id': 999, 'first_name': 'Jazzmin', 'last_name': '',
+             'username': 'Jazzudi_bot', 'is_bot': True},
+        ]
+    monkeypatch.setattr(DashboardServer, '_mtproto_participants',
+                        fake_participants)
+    await api.post('/api/groups', json={'chat_id': '-100777111', 'title': 'Sync Group'})
+    await db.collection('groups').update_one(
+        {'_id': '-100777111'}, {'$set': {'member_ids': [111]}})
+    resp = await api.post('/api/groups/-100777111/sync-members', json={})
+    assert resp.status == 200
+    body = await resp.json()
+    assert body['synced'] == 2 and body['added'] == 1 and body['known'] == 2
+    grp = await db.collection('groups').find_one({'_id': '-100777111'})
+    assert set(grp['member_ids']) == {111, 222}
+    prof = await db.collection('users').find_one({'_id': 222})
+    assert prof and 'New Person' in prof.get('full_name', '')
+
+    await db.set_meta('mtproto_api_id', '')
+    await db.set_meta('mtproto_api_hash', '')
+    bad = await api.post('/api/groups/-100777111/sync-members', json={})
+    assert bad.status == 400
+
+
+async def test_automation_config_roundtrip_and_teach_extraction(api, db):
+    '''Automation settings save partially (nothing hardcoded), and the
+    teach-phrase extractor is driven entirely by the saved config.'''
+    from sirchatalot import automation as auto
+
+    defaults = await (await api.get('/api/automation')).json()
+    assert defaults['calculator_enabled'] is True
+    assert defaults['teach_enabled'] is True
+    assert 'broadcast_groups' in defaults['approval_tools']
+
+    saved = await (await api.post('/api/automation', json={
+        'teach_phrases': ['sikho ke'],
+        'deterministic_image_phrases': ['pic banao'],
+        'approval_tools': ['schedule_message', 'not_a_tool'],
+        'calculator_enabled': False})).json()
+    assert saved['teach_phrases'] == ['sikho ke']
+    assert saved['approval_tools'] == ['schedule_message']
+    assert saved['calculator_enabled'] is False
+    # Partial save: untouched keys keep their value.
+    saved = await (await api.post('/api/automation', json={
+        'teach_enabled': False})).json()
+    assert saved['teach_phrases'] == ['sikho ke']
+    assert saved['teach_enabled'] is False
+    assert auto.extract_teach('sikho ke always greet in Hindi', saved) is None
+    saved = await (await api.post('/api/automation', json={
+        'teach_enabled': True})).json()
+    assert auto.extract_teach('sikho ke always greet in Hindi', saved) \
+        == 'always greet in Hindi'
+
+
+async def test_lead_detection_stage_and_prompt(api, db):
+    '''Lead stages come only from the configured patterns; the prompt
+    line carries the ladder and the contained note into the system
+    prompt so a completed rung is never re-asked.'''
+    from sirchatalot import leads
+
+    cfg = await (await api.post('/api/leads/config', json={
+        'joined_patterns': ['join kar liya'],
+        'deposit_patterns': ['paise de diye'],
+        'joined_label': 'Member ban gaya',
+        'deposit_label': 'Payment ho gayi'})).json()
+    assert cfg['joined_patterns'] == ['join kar liya']
+
+    snap = await leads.record_message(db, 9091, 'maine join kar liya ab')
+    assert snap['joined'] is True and snap['stage'] == 2
+    assert snap['label'] == 'Member ban gaya'
+    # No repeat question: the prompt line says the rung is done.
+    snap = await leads.record_message(db, 9091, 'haan paise de diye')
+    assert snap['stage'] == 3 and snap['deposit'] is True
+    line = await leads.prompt_line(db, 9091)
+    assert 'stage=3' in line and 'deposit=yes' in line
+    # Contained note appears only when the objection was removed.
+    await leads.set_flag(db, 9091, 'contained')
+    line = await leads.prompt_line(db, 9091)
+    assert 'never push them to DM' in line.lower() or 'never push' in line.lower()
+    # Unrelated text never advances the ladder.
+    snap = await leads.record_message(db, 9092, 'hello kya haal hai')
+    assert snap['stage'] == 1 and not snap['joined']
+    # Config is fully editable: disabling leads stops everything.
+    await api.post('/api/leads/config', json={'enabled': False})
+    assert await leads.record_message(db, 9093, 'join kar liya') is None
+    assert await leads.prompt_line(db, 9091) == ''
+
+
+async def test_calculator_is_safe_and_deterministic():
+    '''Arithmetic evaluates exactly, and anything beyond simple maths
+    (imports, attribute access, files) is blocked by the AST whitelist.'''
+    from sirchatalot.tools import calculator as calc
+
+    assert calc.evaluate('(1200 + 450) * 3 / 2') == '2475'
+    assert calc.evaluate('x = 5\nx ** 2') == '25'
+    for dangerous in ("__import__('os').system('dir')",
+                      "open('x.txt')",
+                      "import os"):
+        with pytest.raises(Exception):
+            calc.evaluate(dangerous)
+    assert calc.is_arithmetic_expression('24 * 7 + 3') is True
+    assert calc.is_arithmetic_expression('what is 24 * 7') is False
+    assert calc.is_arithmetic_expression('hello') is False
+
+
+async def test_language_notice_only_on_mismatch(db):
+    '''The script detector is generic, and the notice fires only when the
+    user's script differs from the configured persona language.'''
+    from sirchatalot.chat_manager import ChatManager
+
+    assert ChatManager.detect_script('hello there') == 'Latin'
+    assert ChatManager.detect_script('नमस्ते कैसे हो') == 'Devanagari'
+    assert ChatManager.detect_script('سلام دنیا') == 'Arabic'
+    assert ChatManager.detect_script('12345 !!!') == ''
+
+    persona = PersonaStore(db)
+    manager, _registry = make_manager(db, [], persona=persona)
+    # No persona language configured yet: no notice.
+    assert await manager._language_notice('नमस्ते') == ''
+    # Configure English as the persona language: a Devanagari message
+    # produces the notice, an English one does not.
+    await persona.save_persona({'language': 'English'})
+    notice = await manager._language_notice('नमस्ते कैसे हो')
+    assert 'Devanagari' in notice and 'English' in notice
+    assert await manager._language_notice('hello') == ''
+    # Operator switch turns it off.
+    await db.set_setting('automation_config', {'language_notice_enabled': False})
+    assert await manager._language_notice('नमस्ते') == ''
+    await db.set_setting('automation_config', {})
+
+
+async def test_deterministic_routing_skips_the_model(db):
+    '''Pure arithmetic is answered by the calculator directly (no model
+    turn: the scripted engine is never consumed), and turning the
+    feature off restores the normal model path.'''
+    manager, registry = make_manager(db, [])
+    outcome = await manager.process_text(999001, '24 * 7 + 3')
+    assert outcome is not None and '171' in outcome.text
+    assert registry.engines['primary'].calls == []
+    # Operator switch: off → deterministic path skipped, model runs.
+    await db.set_setting('automation_config',
+                         {'deterministic_enabled': False})
+    registry.engines['primary'].script.append(
+        __import__('tests.test_agent', fromlist=['text_result']).text_result('model answer'))
+    outcome = await manager.process_text(999001, '24 * 7 + 3')
+    assert outcome.text == 'model answer'
+    assert len(registry.engines['primary'].calls) == 1
+
+
+async def test_approval_gate_pauses_then_executes_once(api, db):
+    '''A sensitive tool call is NOT executed before approval; approving
+    runs it exactly once and a second approval is refused.'''
+    from sirchatalot import approvals
+    from sirchatalot.tools import ToolContext, registry
+
+    async def fake_handler(tool, args, ctx):
+        return await approvals.create(
+            db, actor_id=ctx.user_id, tool=tool, args=args)
+
+    ctx = ToolContext(user_id=0, db=db, approval_handler=fake_handler,
+                      automation={'approval_tools': ['broadcast_groups']})
+    result = await registry.dispatch(ctx, 'broadcast_groups',
+                                     json.dumps({'message': 'hello'}))
+    assert result.approval_token and 'NOT been executed' in result.for_model
+    pending = await approvals.get(db, result.approval_token)
+    assert pending['status'] == 'pending'
+
+    first = await approvals.decide(db, result.approval_token, 0, True)
+    assert first['status'] == 'approved' and first['transitioned'] is True
+    executed = await approvals.execute_approved(db, pending)
+    # No bot is wired here, so the tool reports unavailability instead
+    # of pretending to broadcast.
+    assert 'not available' in executed['text']
+    second = await approvals.decide(db, result.approval_token, 0, True)
+    assert second['transitioned'] is False   # never runs twice
+
+
+async def test_group_events_record_and_remove_members(db, monkeypatch):
+    '''Join/add service messages record BOTH the added user and the
+    adder (with identity), and a chat_member leave removes the user —
+    so member lists/tag-all grow with real group activity.'''
+    from types import SimpleNamespace
+
+    import sirchatalot.tg.handlers as handlers
+    CHAT = -100888
+    groups = GroupStore(db)
+    services = SimpleNamespace(groups=groups, db=db)
+    monkeypatch.setattr(handlers, 'get_services', lambda context: services)
+    await db.collection('group_welcomes').update_one(
+        {'_id': str(CHAT)},
+        {'$set': {'_id': str(CHAT), 'enabled': True,
+                  'text': 'Welcome {mention}!', 'button_label': 'B',
+                  'media': None}},
+        upsert=True)
+
+    class FakeBot:
+        id = 999
+        username = 'Jazzudi_bot'
+
+        def __init__(self):
+            self.sent = []
+
+        async def send_message(self, chat_id, text=None, **kwargs):
+            self.sent.append((chat_id, text, kwargs))
+
+        async def get_member_count(self, chat_id):
+            return 9
+
+    def mk(uid, first):
+        return SimpleNamespace(id=uid, first_name=first, last_name='L',
+                               username='u%d' % uid, is_bot=False)
+
+    chat_ns = SimpleNamespace(id=CHAT, title='Rec Group', type='supergroup')
+    context = SimpleNamespace(bot=FakeBot())
+    svc = SimpleNamespace(
+        effective_chat=chat_ns,
+        effective_message=SimpleNamespace(
+            from_user=mk(8801, 'Adder'), new_chat_members=[mk(8802, 'Joined')]))
+    await handlers.group_new_members(svc, context)
+    rec = await groups.get_group(CHAT)
+    assert set(rec['member_ids']) == {8801, 8802}
+    prof = await db.collection('users').find_one({'_id': 8802})
+    assert prof and 'Joined' in prof.get('full_name', '')
+
+    left_update = SimpleNamespace(
+        effective_chat=chat_ns,
+        chat_member=SimpleNamespace(
+            old_chat_member=SimpleNamespace(status='member'),
+            new_chat_member=SimpleNamespace(
+                status='left', user=mk(8802, 'Joined'))),
+        my_chat_member=None)
+    await groups.set_setting(CHAT, 'goodbye_message', 'Goodbye {name}, see you soon!')
+    await handlers.chat_member(left_update, context)
+    # Goodbye goes out in link form (HTML mention), like welcomes.
+    _, bye_text, bye_kwargs = context.bot.sent[-1]
+    assert bye_kwargs.get('parse_mode') == 'HTML'
+    assert '<a href="tg://user?id=8802">Joined</a>' in bye_text
+    rec = await groups.get_group(CHAT)
+    assert 8802 not in rec['member_ids'] and 8801 in rec['member_ids']
+
+    # Disabled welcome doc also silences the goodbye message.
+    await db.collection('group_welcomes').update_one(
+        {'_id': str(CHAT)}, {'$set': {'enabled': False}})
+    sent_before = len(context.bot.sent)
+    left_adder = SimpleNamespace(
+        effective_chat=chat_ns,
+        chat_member=SimpleNamespace(
+            old_chat_member=SimpleNamespace(status='member'),
+            new_chat_member=SimpleNamespace(
+                status='left', user=mk(8801, 'Adder'))),
+        my_chat_member=None)
+    await handlers.chat_member(left_adder, context)
+    assert len(context.bot.sent) == sent_before
+    rec = await groups.get_group(CHAT)
+    assert 8801 not in rec['member_ids']
+
+
+def test_audience_route_uses_skeleton_and_light_loader():
+    '''Audience paints instantly (cache or skeleton) and refreshes only
+    users/groups in the background instead of gating on the full
+    10-endpoint loadCore.'''
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
+        html = f.read()
+    for marker in ('audSkeletonHtml', 'loadAudienceData', '_audienceLoaded',
+                   "state._audienceLoaded=results[1].status==='fulfilled'"):
+        assert marker in html, marker
+    assert "key==='audience'){loadCore()" not in html
+    assert 'audSkeletonHtml()' in html
+    # Welcome cards live inside Audience with their own controls.
+    for marker in ('id="pwEnabled"', 'id="pwText"', 'id="pwMediaFile"',
+                   'id="pwPreview"', 'data-act="pw-save"',
+                   'id="gwEnabled"', 'id="gwGroup"', 'id="gwText"',
+                   'id="gwButton"', 'id="gwMediaFile"', 'id="gwPreview"',
+                   'data-act="gw-save"', 'Jazmin se baat kro 💬',
+                   'loadWelcomeCards', 'savePrivateWelcome',
+                   'saveGroupWelcome', '{member_count}',
+                   "join('<br>')", 'pw-preview-media', 'pwPreviewUrl',
+                   'all_except_admins', 'Everyone except admins',
+                   'gtag-user', 'gdm-user', 'gmDmText',
+                   'Members — Bot start / Personal DM',
+                   'data-act="gw-tag-all"', 'Tag all members in group',
+                   '/tag-all', "addEventListener('change',()=>saveGroupWelcome())",
+                   'Group member sync (MTProto)', 'data-act="mt-save"',
+                   'data-act="gw-sync-members"', 'Sync members from Telegram',
+                   '/api/settings/mtproto', '/sync-members', 'loadMtprotoSettings',
+                   'Automation &amp; Agent tools', 'id="autoCard"',
+                   'data-act="auto-save"', 'data-approval="broadcast_groups"',
+                   'id="autoImgPhrases"', 'id="autoTeachPhrases"',
+                   'loadAutomationCard', 'saveAutomationCard', '/api/automation',
+                   'Lead Funnel', 'id="leadCard"', 'data-act="lead-save"',
+                   'id="leadJoinedPatterns"', 'id="leadDepositPatterns"',
+                   'id="leadPromptTemplate"', 'loadLeadCard', 'saveLeadCard',
+                   '/api/leads/config', 'renderApprovalCard', 'approve-tool',
+                   '/api/chat/approve',
+                   "addEventListener('change',()=>savePrivateWelcome())",
+                   'data-nav="quick"', 'render:renderQuickReplies',
+                   'renderQuickReplies', 'qrEditorHtml', 'qrCardHtml',
+                   'data-act="qr-new"', 'data-act="qr-suggest"',
+                   'data-act="qr-approve"', 'suggestQuickReplies',
+                   'saveQuickReply', '/api/quick-replies'):
+        assert marker in html, marker
+
+
+def test_models_form_prefilled_from_saved_model():
+    '''Connect form is prefilled from the saved model, not rendered empty.'''
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
+        html = f.read()
+    assert 'const curModel=' in html
+    assert 'id="localBaseUrl" value="${esc(curModel.base_url||\'\')}"' in html
+    assert 'id="localModelName" value="${esc(curModel.model||\'\')}"' in html
+    assert 'id="localVision" ${curModel.vision?' in html
+    assert 'id="localTools" ${curModel.tools===false?' in html
+    # Prefill prefers the current/default model and unsaved form edits
+    # survive a refresh via a localStorage draft.
+    assert "x.name===m.current" in html and "x.name===m.default" in html
+    assert 'MODEL_FORM_KEY' in html and 'attachModelFormDraft' in html
+    assert 'clearModelFormDraft' in html
+
+
 def test_help_contains_no_admin_commands(db):
-    '''/help shows only customer-facing commands, no administrative list.'''
+    '''/help is sent to admins only; regular users get no command list.'''
     center, *_ = make_center(db)
-    help_text = asyncio.get_event_loop().run_until_complete(
-        center.execute('help', ctx(42)))
-    # Customer-facing help should not list admin-only commands
+    loop = asyncio.get_event_loop()
+    help_text = loop.run_until_complete(center.execute('help', ctx(42)))
+    # Regular users receive nothing — not even the customer-facing list
+    assert help_text.text == ''
+    assert 'Available commands' not in help_text.text
+    assert '/start' not in help_text.text
     assert '/stop' not in help_text.text
-    assert '/learn' not in help_text.text
-    assert '/assigngroup' not in help_text.text
-    assert '/grouppanel' not in help_text.text
+    # The configured admin (999) still receives the full command list
+    admin_help = loop.run_until_complete(center.execute('help', ctx(999)))
+    assert 'Available commands' in admin_help.text
+    assert '/start - Start the bot and show the welcome message' in admin_help.text
+    assert '/help - Show the commands available to you' in admin_help.text
+    assert '/websearch - Search the web' in admin_help.text
+    assert '/stop' in admin_help.text
+
+
+def test_start_does_not_append_commands_for_regular_users(db):
+    '''/start welcome carries the command list for admins only.'''
+    center, *_ = make_center(db)
+    loop = asyncio.get_event_loop()
+    regular = loop.run_until_complete(center.execute('start', ctx(42)))
+    assert 'Available commands' not in regular.text
+    admin = loop.run_until_complete(center.execute('start', ctx(999)))
+    assert 'Available commands' in admin.text
+
+
+async def test_command_menu_sent_to_admins_only(db):
+    '''set_my_commands: empty default scope, menu scoped to each admin.'''
+    from telegram import BotCommandScopeChat, BotCommandScopeDefault
+
+    from sirchatalot.app import configured_admin_ids, set_command_menu
+    cfg = make_config(telegram={'token': 't', 'admin_id': 999,
+                                'admin_ids': [999, 555]})
+    assert configured_admin_ids(cfg) == [999, 555]
+    calls = []
+
+    class FakeBot:
+        async def set_my_commands(self, commands, scope=None, **kwargs):
+            calls.append((list(commands), scope))
+
+    await set_command_menu(FakeBot(), cfg, db)
+    assert len(calls) == 3
+    assert calls[0][0] == []
+    assert isinstance(calls[0][1], BotCommandScopeDefault)
+    scoped = calls[1:]
+    assert [scope.chat_id for _, scope in scoped] == [999, 555]
+    assert all(isinstance(scope, BotCommandScopeChat) for _, scope in scoped)
+    names = {name for name, _ in scoped[0][0]}
+    assert names == {'start', 'help', 'websearch'}
+
+    # With no admins configured the menu is hidden from everyone
+    calls.clear()
+    cfg_no_admin = make_config(telegram={'token': 't'})
+    await set_command_menu(FakeBot(), cfg_no_admin, db)
+    assert len(calls) == 1
+    assert calls[0][0] == []
+    assert isinstance(calls[0][1], BotCommandScopeDefault)
 
 
 def test_command_center_absent_from_dashboard_html():
     '''Command Center navigation item is removed from dashboard HTML.'''
-    with open('dashboard.html', 'r', encoding='utf-8') as f:
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
         html = f.read()
     # No nav item for commands
     assert 'data-section="commands"' not in html
@@ -1185,48 +4497,50 @@ def test_command_center_absent_from_dashboard_html():
 
 def test_dashboard_admin_chat_has_no_fixed_bot_name():
     '''The admin test chat labels the model by role, not a hardcoded name.'''
-    with open('dashboard.html', 'r', encoding='utf-8') as f:
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
         html = f.read()
     assert 'Chat with SirChatalot' not in html
     assert 'Message SirChatalot' not in html
     assert 'SirChatalot error' not in html
-    assert "appendResponseSkeleton('Assistant')" in html
+    assert "?'You':esc(state.status?.model||'Assistant')" in html
 
 
 def test_prompt_setup_has_complete_example_and_sliders():
-    '''Prompt Setup ships a full neutral example and range controls.'''
-    with open('dashboard.html', 'r', encoding='utf-8') as f:
+    '''Behaviour screen ships a full neutral example and range controls.'''
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
         html = f.read()
     assert 'COMPLETE_PROMPT_EXAMPLE' in html
-    assert 'data-action="prompt-config-example"' in html
+    assert 'data-act="prompt-example"' in html
     assert 'type="range"' in html
-    for section in ('Base persona:', 'Company:', 'Response style:',
-                    'Welcome messages:', 'Learning:', 'Behaviour:',
-                    'Personal chat:', 'Runtime:', 'Use Hinglish:'):
-        assert section in html
-    # a style created by the prompt must be saved before it is selected
-    assert (html.index("await post('/api/persona',payload)") <
-            html.index("await post('/api/groups',{global:true") <
+    for section in ('Base persona:', 'Company:', 'Behaviour:',
+                    'Personal chat:', 'Runtime:', 'Learning:',
+                    'Groups (global defaults):'):
+        assert section in html, section
+    # a prompt-created style is saved before groups and runtime are applied
+    assert (html.index("await post('/api/persona',{persona:patch.persona})") <
+            html.index("await post('/api/groups',{global:true,settings:patch.groups})") <
             html.index("await post('/api/behaviour',patch.runtime)"))
-    # the prompt stays visible across pane re-renders until edited/cleared,
-    # and the generate action is labelled UPDATE
-    assert 'promptConfigText=this.value' in html
-    assert 'esc(promptConfigText)' in html
-    assert "localStorage.setItem(PROMPT_TEXT_KEY" in html
-    assert "localStorage.getItem(PROMPT_TEXT_KEY" in html
-    assert '>UPDATE</button>' in html
+    # the prompt draft survives re-renders and the action is labelled Update
+    assert 'PROMPT_KEY' in html
+    assert 'localStorage.setItem(PROMPT_KEY' in html
+    assert 'localStorage.getItem(PROMPT_KEY' in html
+    assert 'Update</button>' in html
     assert 'GENERATE PREVIEW' not in html
-    assert "act.textContent='UPDATING… '" in html
-    # settings panel enlarge control and group management controls are wired
-    for marker in ('data-action="drawer-expand"', 'id="i-expand"', 'drawer-big',
-                   'data-action="group-member"', 'data-action="group-message"',
-                   'blockedKeywords', 'id="schDate"', 'bcDeleteAfter',
-                   'group-owner-remove', 'data-action="lesson-edit"',
-                   'LEARN FROM RECENT CHATS NOW', '/api/learning/run',
-                   '/api/learning/history', 'id="learningHistory"', 'scroll-box',
-                   'Groups (global defaults):', 'Auto-learn from chats: on',
-                   'id="lAutoLearn"'):
-        assert marker in html
+    for marker in ('data-act="group-member"', 'data-act="group-message"',
+                   'blockedKeywords', 'id="bcDate"', 'id="bcTime"',
+                   'group-owner-remove', 'data-act="lesson-add"',
+                   'id="learningHistory"', '/api/learning/run',
+                   '/api/learning/history', 'id="lAutoLearn"',
+                   'Group defaults', 'data-act="group-defaults"',
+                   'data-act="save-identity"', 'data-act="save-behaviour"',
+                   'data-act="model-connect"', 'data-act="tg-save"'):
+        assert marker in html, marker
+    # dead legacy navigation entries never come back
+    for gone in ('data-section="groups"', 'data-section="access"',
+                 'data-section="users"', 'data-section="files"',
+                 'data-section="image"', 'data-section="audio"',
+                 'data-section="commands"'):
+        assert gone not in html
 
 
 def test_websearch_command_in_command_specs():
@@ -1260,14 +4574,17 @@ async def test_websearch_command_uses_existing_search_engine(db):
     assert 'https://acme.test' in result.text
 
 
-async def test_customer_help_is_exactly_three_commands(db):
-    '''Normal-user /help lists only /start, /help and /websearch.'''
+async def test_customer_help_sends_no_commands(db):
+    '''Normal-user /help sends no command list; admins still get it.'''
     center, *_ = make_center(db)
     result = await center.execute('help', ctx(42))
     commands = [line.split(' - ', 1)[0].strip()
                 for line in result.text.splitlines()
                 if line.strip().startswith('/')]
-    assert commands == ['/start', '/help', '/websearch']
+    assert commands == []
+    assert result.text == ''
+    admin = await center.execute('help', ctx(999))
+    assert '/websearch' in admin.text
 
 
 def test_websearch_handler_registered():

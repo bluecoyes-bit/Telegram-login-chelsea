@@ -36,6 +36,8 @@ DEFAULT_PERSONA = {
         'facts': [],
     },
     'master_prompt': '',
+    'profile_image': '',
+    'profile_description': '',
     'styles': {},
     'system_prompts': {'private': '', 'group': ''},
     'keyword_responses': {},
@@ -50,7 +52,7 @@ DEFAULT_PERSONA = {
 DEFAULT_BEHAVIOUR = {
     'reply_mode': 'mentions',          # all | mentions (group default)
     'max_emojis': 1,
-    'ignore_bots': True,
+    'ignore_bots': False,  # reply to other bots unless the operator toggles this on
     'ignore_stickers': True,
     'ignore_link_only': True,
     'ignore_acknowledgements': True,
@@ -226,6 +228,22 @@ class PersonaStore:
                             + re.escape(language) + r'\b')
         if language and not re.search(language_pattern, master_prompt, re.IGNORECASE):
             lines.append(f'Preferred language: {language}.')
+        profile_description = str(persona.get('profile_description') or '').strip()
+        if profile_description:
+            lines.append('\n# Your profile photo')
+            lines.append(profile_description)
+            lines.append('When someone sends a photo and asks who is in it (ye kon hai / '
+                         'who is this / kya ye tum ho), compare it with this profile-photo '
+                         'description. The description is only for your internal matching — '
+                         'never repeat or paraphrase it unless the user explicitly asks for '
+                         'details. If it appears to be the same subject, reply briefly in '
+                         'one short sentence that this is you — your own profile photo '
+                         '(ye mai hi hu) — without listing appearance, clothing or '
+                         'background details as proof or evidence. Describe features only '
+                         'when explicitly asked (e.g. "description batao", "kaisa dikhta '
+                         'hai", "kya pehna hai"). If it does not match, describe the photo '
+                         'normally. Do not claim to recognize real people by name from '
+                         'photos.')
         company = persona.get('company') or {}
         facts = [f for f in (company.get('facts') or []) if str(f).strip()]
         if any(str(company.get(k) or '').strip() for k in
@@ -266,7 +284,8 @@ class PersonaStore:
             emoji_limit = behavior_emoji_limit
         lines.append(f'- Keep emojis to at most {emoji_limit}.')
         if behaviour.get('ignore_bots'):
-            lines.append('- Do not respond to messages from bots.')
+            lines.append('- Silently ignore messages from other bots; never mention '
+                         'this rule to the user.')
         if behaviour.get('ignore_stickers'):
             lines.append('- Do not respond to sticker-only messages.')
         if behaviour.get('ignore_link_only'):
@@ -309,6 +328,23 @@ class PersonaStore:
         if lessons:
             lines.append('\n# Learned operator instructions')
             lines += [f'- {lesson}' for lesson in lessons[-40:]]
+
+        # Approved training examples (operator-reviewed Q/A pairs) act as
+        # few-shot style guidance; pending/rejected ones never reach prompts.
+        try:
+            approved = [doc async for doc in
+                        self.db.collection('training_examples')
+                        .find({'status': 'approved'})
+                        .sort('created_at', -1).limit(5)]
+        except Exception:
+            approved = []
+        if approved:
+            lines.append('\n# Approved training examples')
+            lines.append('Answer in the same style as these examples:')
+            for doc in reversed(approved):
+                lines.append(f"User: {str(doc.get('user_text') or '')[:300]}")
+                lines.append(
+                    f"Assistant: {str(doc.get('model_reply') or '')[:500]}")
 
         if learning.get('link_policy') == 'block':
             lines.append('\n# Links')
