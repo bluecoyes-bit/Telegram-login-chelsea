@@ -27,6 +27,17 @@ def test_missing_file():
         load_config('/nonexistent/config.yaml')
 
 
+def test_missing_default_config_boots_from_env(monkeypatch):
+    '''No ./data/config.yaml (e.g. a fresh Render deploy): the default
+    path boots from environment instead of exiting, so MongoDB
+    dashboard overrides can supply the real token/models at startup.'''
+    monkeypatch.setenv('SIRCHATALOT_CONFIG', '/nonexistent-dir/config.yaml')
+    monkeypatch.setenv('TELEGRAM_TOKEN', '123:abc')
+    cfg = load_config()
+    assert cfg.telegram.token == '123:abc'
+    assert cfg.default_model in [m.name for m in cfg.models]
+
+
 def test_invalid_yaml(tmp_path):
     path = tmp_path / 'config.yaml'
     path.write_text('telegram: [unclosed', encoding='utf-8')
