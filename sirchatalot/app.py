@@ -62,6 +62,22 @@ DOCUMENT_FILTER = (
 def build_services(cfg: AppConfig, db: Database) -> Services:
     registry = ModelRegistry(cfg, db)
 
+    async def _auto_vision_off(model_name: str) -> None:
+        '''Server rejected image input: turn this model's Vision toggle
+        OFF live and persist it in the dashboard overrides so it stays
+        off after restart (history then flattens to text instead of
+        failing every turn).'''
+        eng = registry.engines.get(model_name)
+        if eng is not None and eng.spec.vision:
+            eng.spec.vision = False
+        for spec in cfg.models:
+            if spec.name == model_name and spec.vision:
+                spec.vision = False
+        from sirchatalot.dashboard import persist_model_vision_off
+        await persist_model_vision_off(db, model_name)
+
+    registry.on_vision_unsupported = _auto_vision_off
+
     image_engine = None
     if cfg.image_generation is not None:
         from sirchatalot.media.images import ImageEngine

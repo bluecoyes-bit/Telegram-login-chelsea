@@ -137,6 +137,29 @@ async def save_overrides(db: Database, data: dict) -> None:
     await db.set_meta(OVERRIDES_KEY, json.dumps(data, default=_json_safe))
 
 
+async def persist_model_vision_off(db: Database, model_name: str) -> bool:
+    '''Auto-disable vision for a dashboard-connected model whose server
+    rejected image input at runtime (e.g. llama.cpp without --mmproj).
+
+    Flips ``vision`` to false in the persisted overrides so the toggle
+    stays OFF in the dashboard and on the next restart; only that one
+    field of that one model changes. Returns True when a saved entry
+    was actually flipped (models that live only in config.yaml have no
+    override row — their spec is still disabled for this process).'''
+    overrides = await load_overrides(db)
+    models = overrides.get('models') or []
+    changed = False
+    for entry in models:
+        if isinstance(entry, dict) and entry.get('name') == model_name \
+                and entry.get('vision'):
+            entry['vision'] = False
+            changed = True
+    if changed:
+        overrides['models'] = models
+        await save_overrides(db, overrides)
+    return changed
+
+
 async def apply_overrides(cfg, db: Database) -> None:
     '''Apply persisted dashboard settings before services are built at startup.'''
     overrides = await load_overrides(db)

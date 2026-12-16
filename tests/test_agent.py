@@ -134,6 +134,88 @@ async def test_fallback_on_timeout(db):
     assert spec.name == 'backup'
 
 
+async def test_image_reject_retries_text_only_same_engine(db):
+    '''A vision-declared model whose server rejects image input (e.g.
+    llama.cpp without --mmproj) must not fail the turn: the same engine
+    is retried with the history flattened to text, and remembered as
+    visionless so later turns skip the doomed first attempt.'''
+    import httpx
+    from openai import InternalServerError
+
+    _req = httpx.Request('POST', 'http://test/v1/chat/completions')
+    _resp = httpx.Response(
+        500, request=_req,
+        json={'error': {'message': '500 - image input is not supported'}})
+    registry = make_registry(db, [
+        InternalServerError(
+            '500 - image input is not supported - hint: mmproj',
+            response=_resp, body=None),
+        text_result('text answer'),
+        text_result('second answer'),
+    ])
+    history = [
+        {'role': 'user', 'content': [
+            {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,x'}},
+            {'type': 'text', 'text': 'ye tum ho?'}]},
+        {'role': 'user', 'content': 'hi'},
+    ]
+    result, spec = await registry.complete(1, history)
+    assert result.message['content'] == 'text answer'
+    assert spec.name == 'primary'
+    assert 'primary' in registry._visionless
+    # First attempt carried the image; the retry was flattened to text.
+    first = registry.engines['primary'].calls[0]['messages']
+    assert isinstance(first[0]['content'], list)
+    second = registry.engines['primary'].calls[1]['messages']
+    assert isinstance(second[0]['content'], str)
+    assert 'cannot see it' in second[0]['content']
+    # Next turn goes straight to text-only (no doomed first attempt).
+    result, _spec = await registry.complete(1, history)
+    assert result.message['content'] == 'second answer'
+    assert len(registry.engines['primary'].calls) == 3
+    third = registry.engines['primary'].calls[2]['messages']
+    assert isinstance(third[0]['content'], str)
+
+
+async def test_image_reject_turns_vision_toggle_off_and_persists(db):
+    '''When the model server rejects image input, the dashboard Vision
+    toggle turns itself OFF: the live spec flips and vision=false is
+    persisted in the Mongo overrides, so it stays off after restart.'''
+    import httpx
+    from openai import InternalServerError
+
+    from sirchatalot.dashboard import load_overrides, save_overrides
+
+    await save_overrides(db, {'models': [{
+        'name': 'primary', 'model': 'gpt-test', 'api_key': 'k',
+        'vision': True, 'tools': True, 'default': True}]})
+    _req = httpx.Request('POST', 'http://test/v1/chat/completions')
+    _resp = httpx.Response(500, request=_req, json={'error': {'message': 'x'}})
+    registry = make_registry(db, [
+        InternalServerError('500 - image input is not supported',
+                            response=_resp, body=None),
+        text_result('text answer'),
+    ])
+
+    async def auto_off(name):
+        eng = registry.engines.get(name)
+        if eng is not None:
+            eng.spec.vision = False
+        from sirchatalot.dashboard import persist_model_vision_off
+        await persist_model_vision_off(db, name)
+
+    registry.on_vision_unsupported = auto_off
+    history = [{'role': 'user', 'content': [
+        {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,x'}},
+        {'type': 'text', 'text': 'hi'}]}]
+    result, _spec = await registry.complete(1, history)
+    assert result.message['content'] == 'text answer'
+    assert registry.engines['primary'].spec.vision is False
+    saved = (await load_overrides(db)).get('models') or []
+    entry = next(m for m in saved if m.get('name') == 'primary')
+    assert entry['vision'] is False
+
+
 async def test_all_models_failed(db):
     registry = make_registry(
         db,
