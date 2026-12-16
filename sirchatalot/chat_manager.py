@@ -23,6 +23,13 @@ from sirchatalot.tools import ToolContext, registry as tool_registry
 
 logger = get_logger('chat')
 
+# User-facing reply whenever the model service cannot answer (all
+# configured models failed, connection lost, rate limited, or an
+# unexpected turn failure). Kept in Jazmin's voice on every surface —
+# Telegram, groups and dashboard chat — instead of leaking a technical
+# English error. The real cause is still logged at ERROR/WARNING.
+MODEL_UNAVAILABLE_TEXT = 'Mai thodi der me baat karti hoon...'
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -813,12 +820,13 @@ class ChatManager:
         except AllModelsFailedError as e:
             logger.error(f'All models failed for user {user_id}: {e}')
             return AgentOutcome(
-                text='The AI service is currently unavailable or rate limited. '
-                     'Please try again later.',
+                text=MODEL_UNAVAILABLE_TEXT,
                 messages=[], spec=await self.registry.spec_for_user(user_id))
         except Exception:
             logger.exception(f'Could not process message from user {user_id}')
-            return None
+            return AgentOutcome(
+                text=MODEL_UNAVAILABLE_TEXT,
+                messages=[], spec=await self.registry.spec_for_user(user_id))
 
     async def _fastpath_outcome(self, user_id: int, reply_text: str,
                                 effective_text: str, reply_ctx,
@@ -1108,12 +1116,13 @@ class ChatManager:
         except AllModelsFailedError as e:
             logger.error(f'All models failed for user {user_id}: {e}')
             return AgentOutcome(
-                text='The AI service is currently unavailable or rate limited. '
-                     'Please try again later.',
+                text=MODEL_UNAVAILABLE_TEXT,
                 messages=[], spec=await self.registry.spec_for_user(user_id))
         except Exception:
             logger.exception(f'Could not retry for user {user_id}')
-            return None
+            return AgentOutcome(
+                text=MODEL_UNAVAILABLE_TEXT,
+                messages=[], spec=await self.registry.spec_for_user(user_id))
 
     def _session_length_note(self, outcome: AgentOutcome) -> str:
         text = outcome.text

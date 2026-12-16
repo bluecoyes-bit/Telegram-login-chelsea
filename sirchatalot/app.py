@@ -656,6 +656,18 @@ def run() -> None:
 
         started = time.monotonic()
         try:
+            # Clear any stale webhook before polling: PTB's run_polling
+            # already calls delete_webhook(drop_pending_updates=False),
+            # and doing it explicitly here makes a leftover webhook
+            # (e.g. from an old deploy) visible in the logs instead of
+            # silently swallowing every Telegram update while the
+            # dashboard keeps working.
+            try:
+                current_loop.run_until_complete(
+                    application.bot.delete_webhook(drop_pending_updates=False))
+            except Exception:
+                logger.debug('delete_webhook before polling failed',
+                             exc_info=True)
             # bootstrap_retries=-1: keep retrying the initial connection instead
             # of dying when Telegram (or the proxy) is down at startup
             application.run_polling(poll_interval=net.poll_interval,

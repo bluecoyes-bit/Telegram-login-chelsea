@@ -72,7 +72,10 @@ async def test_all_models_failed_gives_transient_error_text(db):
     registry.engines['backup'].script = [APITimeoutError(request=None)]
     outcome = await manager.process_text(1, 'hi')
     assert outcome is not None
-    assert 'try again later' in outcome.text
+    # Jazmin-voice transient reply — never the technical English error.
+    assert outcome.text == 'Mai thodi der me baat karti hoon...'
+    assert 'try again later' not in outcome.text
+    assert 'unavailable' not in outcome.text.casefold()
     assert '/delete' not in outcome.text
 
 

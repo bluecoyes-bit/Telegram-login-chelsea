@@ -1302,6 +1302,21 @@ class FakeContext:
         self.application = type('A', (), {'bot_data': {'services': services}})()
 
 
+async def test_none_outcome_replies_in_jazmin_voice(db):
+    '''Even if the chat layer ever returns None, the Telegram handler
+    answers with the friendly Jazmin line — never a technical error
+    and never silence.'''
+    from sirchatalot.tg import handlers
+
+    center, persona, groups, cfg = make_center(db)
+    services = Services(cfg=cfg, db=db, registry=None, chat=None,
+                        persona=persona, groups=groups, commands=center)
+    update = FakeUpdate('hello', 42)
+    await handlers._reply_outcome(update, FakeContext(services), None)
+    assert update.message.replies == ['Mai thodi der me baat karti hoon...']
+    assert handlers.GENERIC_ERROR == 'Mai thodi der me baat karti hoon...'
+
+
 async def test_telegram_adapter_help_and_confirmation(db):
     from sirchatalot.tg import handlers
 

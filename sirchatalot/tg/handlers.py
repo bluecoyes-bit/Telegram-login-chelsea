@@ -34,7 +34,10 @@ logger = get_logger('handlers')
 
 VOICE_DIR = './data/voice'   # temporary downloads only; never permanent storage
 
-GENERIC_ERROR = 'Sorry, something went wrong. Please try again later.'
+# Jazmin-voice fallback for any failed turn (model down, generic
+# exception, empty outcome). One wording everywhere — never expose a
+# technical English error to Telegram users.
+GENERIC_ERROR = 'Mai thodi der me baat karti hoon...'
 
 
 def sanitize_filename(filename: str | None) -> str:
