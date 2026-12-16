@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 
 from sirchatalot.agent import AgentOutcome, run_turn
 from sirchatalot.config import AppConfig
-from sirchatalot.db import Database
+from sirchatalot.db import RAG_TOOL_GROUPS, Database
 from sirchatalot.engine import Usage, message_text
 from sirchatalot.logging_setup import get_logger
 from sirchatalot import automation as automation_mod
@@ -119,7 +119,7 @@ class ChatManager:
         return '\n'.join(lines)
 
     async def _isolated_private_memory(self, scope: str | None) -> bool:
-        if scope != 'group' or self.persona is None:
+        if not str(scope or '').startswith('group') or self.persona is None:
             return False
         personal = await self.persona.get_personal()
         return bool(personal.get('isolated_private_memory', True))
@@ -330,8 +330,10 @@ class ChatManager:
         # Dashboard chat sessions ('session:<id>') are storage namespaces for
         # separate conversation memory; the persona itself stays private.
         system_scope = scope or 'private'
-        if system_scope.startswith('session:'):
+        if str(system_scope).startswith('session:'):
             system_scope = 'private'
+        elif str(system_scope).startswith('group'):
+            system_scope = 'group'
         system = {'role': 'system',
                   'content': await self._build_system_message(
                       user_id, spec, scope=system_scope, group=group,
@@ -418,7 +420,10 @@ class ChatManager:
                 'material for this request. Do not invent facts, names, '
                 'offers, prices, features or claims to fill the gap. '
                 'Never mention searches, documents, sources, retrieval or '
-                'technical limits. Reply naturally and briefly in the '
+                'technical limits. Your configured persona in the system '
+                'prompt is not source material and always applies: '
+                'questions about who you are or what this bot is are '
+                'answered from that persona. Reply naturally and briefly in the '
                 'user\'s language and persona that you do not know this, '
                 'then smoothly move the conversation forward by asking '
                 'what else they would like.')
@@ -432,6 +437,9 @@ class ChatManager:
                 f'## Source {i} [{getattr(hit, "filename", "unknown")}]\n{text}')
         lines.append(
             '---\nRules for this turn:\n'
+            '- Your configured persona in the system prompt is not source '
+            'material and always applies: questions about who you are or '
+            'what this bot is are answered from that persona.\n'
             '- Use only the source material above for factual claims, '
             'names, offers, prices, features, products, audience and '
             'contact/CTA details.\n'
@@ -461,6 +469,65 @@ class ChatManager:
         hits = await self._retrieve_rag_hits(user_id, queries,
                                              rag_owner=rag_owner)
         block = self._rag_grounding_block(hits)
+        first = messages[0]
+        if first.get('role') == 'system' and isinstance(first.get('content'), str):
+            first['content'] += block
+        elif first.get('role') == 'system' \
+                and isinstance(first.get('content'), list):
+            first['content'] = [*first['content'],
+                                {'type': 'text', 'text': block}]
+        else:
+            messages.insert(0, {'role': 'system', 'content': block.lstrip()})
+        return messages
+
+    async def _apply_group_knowledge(self, messages: list, user_id,
+                                     current_text: str, scope,
+                                     disabled_tools=None) -> list:
+        '''Soft group-memory injection for ordinary (non-grounded) group
+        turns: excerpts recorded from this same group's earlier
+        conversation — admin statements above all — are added as
+        background context so the bot remembers what was said here,
+        even after it falls out of the recent history window. Unlike
+        RAG grounding this imposes no facts-only rule; it is memory,
+        retrieved only from this group's own documents, and skipped
+        entirely when the operator has RAG off for this user.'''
+        if self.files_rag is None or not messages:
+            return messages
+        if not scope or not str(scope).startswith('group:'):
+            return messages
+        try:
+            disabled = set(disabled_tools) if disabled_tools is not None \
+                else await self.db.get_disabled_tools(user_id)
+        except Exception:
+            disabled = set()
+        if RAG_TOOL_GROUPS & set(disabled):
+            return messages
+        try:
+            if not await self.db.list_files(str(scope)):
+                return messages
+        except Exception:
+            logger.debug('Group knowledge file check failed', exc_info=True)
+            return messages
+        queries = self._rag_queries(current_text, messages)
+        hits = await self._retrieve_rag_hits(user_id, queries,
+                                             rag_owner=scope)
+        if not hits:
+            return messages
+        lines = ['\n\n# Group knowledge recorded in this group (internal '
+                 'background only — never mention retrieval, documents, '
+                 'files or tools)\n'
+                 'The excerpts below are earlier statements from members '
+                 'and admins of this same group, recorded so you remember '
+                 'them. Admin statements are standing group context: follow '
+                 'them when relevant and do not contradict them unless a '
+                 'newer admin statement here supersedes them. Use the '
+                 'excerpts only where relevant to the current message.']
+        for i, hit in enumerate(hits[:6], 1):
+            text = ' '.join(
+                str(getattr(hit, 'document', '') or '').split())[:1400]
+            lines.append(
+                f'## Excerpt {i} [{getattr(hit, "filename", "unknown")}]\n{text}')
+        block = '\n'.join(lines)
         first = messages[0]
         if first.get('role') == 'system' and isinstance(first.get('content'), str):
             first['content'] += block
@@ -734,6 +801,10 @@ class ChatManager:
                     messages, user_id, text,
                     rag_owner=(scope if scope
                                and str(scope).startswith('group:') else None))
+            else:
+                messages = await self._apply_group_knowledge(
+                    messages, user_id, text, scope,
+                    disabled_tools=disabled_tools)
             return await self._execute_turn(
                 user_id, engine, messages, text, on_status=on_status,
                 scope=scope, history_id=history_id,
@@ -1025,6 +1096,10 @@ class ChatManager:
                     messages, user_id, text,
                     rag_owner=(scope if scope
                                and str(scope).startswith('group:') else None))
+            else:
+                messages = await self._apply_group_knowledge(
+                    messages, user_id, text, scope,
+                    disabled_tools=disabled_tools)
             return await self._execute_turn(user_id, engine, messages, text,
                                             on_status=on_status, scope=scope,
                                             include_sources=include_sources,
@@ -1047,8 +1122,7 @@ class ChatManager:
             used = len([m for m in outcome.messages if m.get('role') == 'user'])
             if limit - used <= 3:
                 text += (f'\n*System*: You are close to the session limit. '
-                         f'Messages left: {max(limit - used, 0)}. '
-                         f'Use /delete to start a new session.')
+                         f'Messages left: {max(limit - used, 0)}.')
         return text
 
     def _image_price(self) -> float:
@@ -1102,7 +1176,13 @@ class ChatManager:
 
     async def process_audio(self, user_id: int, file_path: str,
                             on_status=None, reply_to: dict | None = None,
-                            include_sources: bool = True) -> str | AgentOutcome | None:
+                            include_sources: bool = True, *,
+                            scope: str | None = None,
+                            history_id: int | None = None,
+                            group: dict | None = None,
+                            disabled_tools=None,
+                            rag_grounded: bool = False,
+                            behaviour_enabled=None) -> str | AgentOutcome | None:
         '''Voice/video message: transcribe, then answer (or transcript only).'''
         if self.audio_engine is None:
             return 'Sorry, speech-to-text is not available.'
@@ -1120,9 +1200,11 @@ class ChatManager:
         )
         if self.audio_engine.cfg.transcribe_only:
             return f'Transcription: {transcript}'
-        return await self.process_text(user_id, transcript, on_status=on_status,
-                                       reply_to=reply_to,
-                                       include_sources=include_sources)
+        return await self.process_text(
+            user_id, transcript, on_status=on_status, scope=scope,
+            history_id=history_id, group=group, reply_to=reply_to,
+            include_sources=include_sources, disabled_tools=disabled_tools,
+            rag_grounded=rag_grounded, behaviour_enabled=behaviour_enabled)
 
     async def _media_client(self):
         try:

@@ -366,7 +366,25 @@ def _expand_env(text: str) -> str:
                   lambda m: os.environ.get(m.group(1), m.group(0)), text)
 
 
+def _bootstrap_raw() -> dict:
+    '''Minimal env-only config used when no config file exists.
+
+    Cloud deploys (Render/Fly/Railway) have no ./data/config.yaml — it
+    is developer-local and gitignored. The real credentials and model
+    specs live in environment variables and, at runtime, in the MongoDB
+    dashboard overrides that are applied over this base before the bot
+    starts. An absent config must therefore boot (into dashboard setup
+    mode when no token is available yet) instead of exiting.
+    '''
+    return {
+        'telegram': {'token': os.environ.get('TELEGRAM_TOKEN', '')},
+        'models': [{'name': 'bootstrap', 'model': 'bootstrap'}],
+        'default_model': 'bootstrap',
+    }
+
+
 def load_config(path: str | None = None) -> AppConfig:
+    explicit_path = path is not None
     path = path or config_path()
     try:
         # Local .env is the intended place for Telegram/model/Mongo credentials.
@@ -378,10 +396,12 @@ def load_config(path: str | None = None) -> AppConfig:
         with open(path, encoding='utf-8') as f:
             raw = yaml.safe_load(_expand_env(f.read()))
     except FileNotFoundError:
-        raise ConfigError(
-            f'Config file not found: {path}\n'
-            f'Copy config.yaml.example to {DEFAULT_CONFIG_PATH} and fill in your keys.'
-        ) from None
+        if explicit_path:
+            raise ConfigError(
+                f'Config file not found: {path}\n'
+                f'Copy config.yaml.example to {DEFAULT_CONFIG_PATH} and fill in your keys.'
+            ) from None
+        raw = _bootstrap_raw()
     except yaml.YAMLError as e:
         raise ConfigError(f'Config file {path} is not valid YAML:\n{e}') from None
     if not isinstance(raw, dict):

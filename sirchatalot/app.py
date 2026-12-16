@@ -403,12 +403,26 @@ async def set_command_menu(bot, cfg: AppConfig, db: Database) -> None:
     '''Send the command menu to admins only.
 
     The default scope gets an empty menu, so regular users see no command
-    list at all; each configured admin gets the /start, /help and /websearch
-    menu scoped to their own chat.
+    list at all; each administrator — configured admin ids plus the
+    global owners stored in MongoDB — gets the /start, /help and
+    /websearch menu scoped to their own chat.
     '''
     commands = await telegram_menu(cfg, db)
     await bot.set_my_commands([], scope=BotCommandScopeDefault())
-    for admin_id in configured_admin_ids(cfg):
+    recipients = list(configured_admin_ids(cfg))
+    try:
+        from sirchatalot.groups import GroupStore
+        for owner_id in (await GroupStore(db).global_owners()).keys():
+            try:
+                owner_int = int(owner_id)
+            except (TypeError, ValueError):
+                continue
+            if owner_int > 0 and owner_int not in recipients:
+                recipients.append(owner_int)
+    except Exception:
+        logger.debug('Could not load global owners for command menu',
+                     exc_info=True)
+    for admin_id in recipients:
         await bot.set_my_commands(commands,
                                   scope=BotCommandScopeChat(chat_id=admin_id))
 

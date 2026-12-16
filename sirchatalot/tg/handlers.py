@@ -5,6 +5,7 @@ import os
 import re
 import time
 import uuid
+from functools import wraps
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
@@ -14,7 +15,8 @@ from telegram.ext import ContextTypes
 from sirchatalot import automation as automation_mod
 from sirchatalot import leads as leads_mod
 from sirchatalot import welcome as welcome_mod
-from sirchatalot.commands import CommandContext
+from sirchatalot.commands import (ROLE_GROUP_OWNER, ROLE_MASTER,
+                                  CommandContext)
 from sirchatalot.groups import GroupStore
 from sirchatalot.logging_setup import get_logger
 from sirchatalot.tg import ratelimit
@@ -32,7 +34,7 @@ logger = get_logger('handlers')
 
 VOICE_DIR = './data/voice'   # temporary downloads only; never permanent storage
 
-GENERIC_ERROR = 'Sorry, something went wrong. You can try later or /delete your session.'
+GENERIC_ERROR = 'Sorry, something went wrong. Please try again later.'
 
 
 def sanitize_filename(filename: str | None) -> str:
@@ -133,6 +135,49 @@ async def _is_group_admin(update, context) -> bool:
 
 async def _bot_paused(services) -> bool:
     return (await services.db.get_meta('bot_paused')) == '1'
+
+
+async def _actor_is_admin(update, context) -> bool:
+    '''True only for administrators: configured admin ids (master),
+    global owners and per-group owners — all resolved from config and
+    MongoDB at call time, never from a hardcoded id list. Regular
+    users are never admins; they simply chat.'''
+    user = getattr(update, 'effective_user', None)
+    if user is None:
+        return False
+    services = get_services(context)
+    center = getattr(services, 'commands', None)
+    if center is not None:
+        try:
+            chat = getattr(update, 'effective_chat', None)
+            role = await center.role_for(
+                user.id, chat.id if chat is not None else None)
+            if role in (ROLE_MASTER, ROLE_GROUP_OWNER):
+                return True
+        except Exception:
+            logger.debug('Could not resolve actor role', exc_info=True)
+    return _actor_is_master(services, user.id)
+
+
+def _admin_only(func):
+    '''Gate a slash-command handler (or its inline buttons) to admins.
+
+    Non-admins get no execution and no reply advertising the command;
+    they can still chat normally — behaviour and tools are controlled
+    from the dashboard. Callback queries are answered so the client's
+    spinner stops.'''
+    @wraps(func)
+    async def wrapped(update, context, *args, **kwargs):
+        if not await _actor_is_admin(update, context):
+            query = getattr(update, 'callback_query', None)
+            if query is not None:
+                try:
+                    await query.answer()
+                except Exception:
+                    pass
+            return None
+        return await func(update, context, *args, **kwargs)
+    return wrapped
 
 
 def _reply_context(update) -> dict | None:
@@ -290,6 +335,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 @is_authorized
+@_admin_only
 async def statistics_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = get_services(context)
     text = await services.chat.stats_text(update.effective_user.id)
@@ -297,6 +343,7 @@ async def statistics_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 @is_authorized
+@_admin_only
 async def delete_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = get_services(context)
     deleted = await services.chat.delete_chat(update.effective_user.id)
@@ -308,6 +355,7 @@ async def delete_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 @is_authorized
+@_admin_only
 async def limit_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = get_services(context)
     allowed, used, limit = await ratelimit.check(
@@ -334,6 +382,7 @@ def _model_keyboard(services, current: str | None) -> InlineKeyboardMarkup:
 
 
 @is_authorized
+@_admin_only
 async def model_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = get_services(context)
     current = await services.db.get_selected_model(update.effective_user.id)
@@ -346,6 +395,7 @@ async def model_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 @is_authorized
+@_admin_only
 async def model_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = get_services(context)
     query = update.callback_query
@@ -388,6 +438,7 @@ def _memory_text(memories) -> str:
 
 
 @is_authorized
+@_admin_only
 async def memory_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = get_services(context)
     if services.chat.memory is None:
@@ -399,6 +450,7 @@ async def memory_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 @is_authorized
+@_admin_only
 async def memory_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = get_services(context)
     query = update.callback_query
@@ -444,6 +496,7 @@ def _tools_view(services, disabled: set[str]):
 
 
 @is_authorized
+@_admin_only
 async def tools_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = get_services(context)
     disabled = await services.db.get_disabled_tools(update.effective_user.id)
@@ -452,6 +505,7 @@ async def tools_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 @is_authorized
+@_admin_only
 async def tools_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = get_services(context)
     query = update.callback_query
@@ -470,6 +524,7 @@ async def tools_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 # ---- styles ----
 
 @is_authorized
+@_admin_only
 async def style_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = get_services(context)
     styles = (await services.persona.get_persona()).get('styles') or {}
@@ -489,6 +544,7 @@ async def style_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 @is_authorized
+@_admin_only
 async def style_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = get_services(context)
     query = update.callback_query
@@ -589,12 +645,28 @@ _group_transcript_last_flush: dict = {}
 GROUP_TRANSCRIPT_FLUSH_EVERY = 20
 GROUP_TRANSCRIPT_FLUSH_SECONDS = 300
 GROUP_TRANSCRIPT_MAX_LINES = 400
+# Admin statements are kept in a separate, long-lived document (not the
+# rolling 400-line transcript window) so what an admin said in the group
+# stays in knowledge instead of scrolling away.
+GROUP_ADMIN_STATEMENTS_FILE = 'admin-statements.txt'
+GROUP_ADMIN_MAX_LINES = 10000
 
 
 async def _flush_group_transcript(services, chat_id) -> None:
     key = str(chat_id)
-    lines = _group_transcript_buffers.pop(key, [])
+    entries = _group_transcript_buffers.pop(key, [])
     _group_transcript_last_flush[key] = time.time()
+    # Entries are (line, is_admin) tuples; tolerate plain strings from
+    # any older in-flight buffer shape.
+    lines, admin_lines = [], []
+    for entry in entries:
+        if isinstance(entry, tuple):
+            line, is_admin_entry = entry
+            if is_admin_entry:
+                admin_lines.append(line)
+        else:
+            line = entry
+        lines.append(line)
     if not lines:
         return
     db = getattr(services, 'db', None)
@@ -627,9 +699,34 @@ async def _flush_group_transcript(services, chat_id) -> None:
             await rag.process_text(combined, user_id=owner, filename=filename)
         except Exception:
             logger.debug('Could not index group transcript', exc_info=True)
+    if admin_lines:
+        # Long-lived admin memory for this group, indexed under the same
+        # group owner so group turns can retrieve it.
+        try:
+            existing_admin = ''
+            blob = await db.get_document(
+                owner, GROUP_ADMIN_STATEMENTS_FILE)
+            if blob:
+                existing_admin = blob.decode('utf-8', 'replace')
+            kept_admin = (existing_admin.splitlines() + admin_lines)[
+                -GROUP_ADMIN_MAX_LINES:]
+            combined_admin = '\n'.join(kept_admin)
+            await db.put_document(
+                owner, GROUP_ADMIN_STATEMENTS_FILE,
+                combined_admin.encode('utf-8'),
+                source='group-admin-statements', register=True,
+                replace=True)
+            if rag is not None:
+                await rag.process_text(
+                    combined_admin, user_id=owner,
+                    filename=GROUP_ADMIN_STATEMENTS_FILE)
+        except Exception:
+            logger.debug('Could not store group admin statements',
+                         exc_info=True)
 
 
-async def _capture_group_message(services, chat, sender, text) -> None:
+async def _capture_group_message(services, chat, sender, text,
+                                 *, admin: bool = False) -> None:
     if chat is None or sender is None:
         return
     clean = ' '.join(str(text or '').split())[:500]
@@ -639,9 +736,12 @@ async def _capture_group_message(services, chat, sender, text) -> None:
             or str(getattr(sender, 'id', '') or ''))
     key = str(chat.id)
     buf = _group_transcript_buffers.setdefault(key, [])
-    buf.append(f'{name}: {clean}')
+    buf.append((f'{name}: {clean}', bool(admin)))
     last_flush = _group_transcript_last_flush.get(key)
-    if len(buf) >= GROUP_TRANSCRIPT_FLUSH_EVERY or (
+    # Admin statements flush immediately: they must survive a restart
+    # and be retrievable right away, not sit in the RAM buffer until
+    # the next 20th message or 5-minute tick.
+    if admin or len(buf) >= GROUP_TRANSCRIPT_FLUSH_EVERY or (
             last_flush is not None
             and time.time() - last_flush > GROUP_TRANSCRIPT_FLUSH_SECONDS):
         await _flush_group_transcript(services, chat.id)
@@ -728,7 +828,8 @@ async def _group_message_allowed(update, context, services) -> bool:
     # to this message, e.g. an admin in all_except_admins mode).
     if not settings.get('bot_muted'):
         try:
-            await _capture_group_message(services, chat, sender, text)
+            await _capture_group_message(services, chat, sender, text,
+                                         admin=bool(is_admin))
         except Exception:
             logger.debug('Group transcript capture failed', exc_info=True)
     # Media without any text/caption still counts as content for gating.
@@ -740,6 +841,7 @@ async def _group_message_allowed(update, context, services) -> bool:
 
 
 @is_authorized
+@_admin_only
 async def retry_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     '''Regenerate the answer to the last message.'''
     services = get_services(context)
@@ -758,6 +860,7 @@ async def retry_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 @is_authorized
+@_admin_only
 async def undo_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     '''Remove the last exchange from the history.'''
     services = get_services(context)
@@ -773,9 +876,14 @@ async def undo_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 @is_authorized
 async def answer_voice_or_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = get_services(context)
-    if _is_group_chat(update.effective_chat) and not await _group_message_allowed(
-            update, context, services):
-        return
+    scope = history_id = group = None
+    if _is_group_chat(update.effective_chat):
+        if not await _group_message_allowed(update, context, services):
+            return
+        scope = f'group:{update.effective_chat.id}'
+        history_id = update.effective_chat.id
+        if getattr(services, 'groups', None) is not None:
+            group = await services.groups.effective_settings(history_id)
     if services.chat.audio_engine is None:
         await update.effective_message.reply_text('Sorry, speech-to-text is not available.')
         return
@@ -797,10 +905,12 @@ async def answer_voice_or_video(update: Update, context: ContextTypes.DEFAULT_TY
                 file_unique_id=getattr(media, 'file_unique_id', ''),
                 content_type='audio/ogg' if update.message.voice else 'video/mp4',
                 location={'storage': 'telegram'})
-            result = await services.chat.process_audio(update.effective_user.id, file_path,
-                                                       on_status=status,
-                                                       reply_to=_reply_context(update),
-                                                       include_sources=False)
+            result = await services.chat.process_audio(
+                update.effective_user.id, file_path, on_status=status,
+                scope=scope, history_id=history_id, group=group,
+                reply_to=_reply_context(update), include_sources=False,
+                rag_grounded=bool(group and group.get('group_mode')
+                                  == 'all_except_admins'))
         finally:
             await status.cleanup()
             if os.path.exists(file_path):
@@ -827,8 +937,7 @@ async def process_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     spec = await services.registry.spec_for_user(user_id)
     if not spec.vision:
         await update.effective_message.reply_text(
-            f'Your current model ({spec.name}) does not support images. '
-            f'Use /model to switch to a vision-capable model.')
+            f'Your current model ({spec.name}) does not support images.')
         return
     try:
         tg_file = await context.bot.get_file(update.message.photo[-1].file_id)
@@ -864,6 +973,7 @@ async def process_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 @is_authorized
+@_admin_only
 async def imagine_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = get_services(context)
     if services.chat.image_engine is None:
@@ -945,7 +1055,7 @@ async def downloader(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         spec = await services.registry.spec_for_user(user_id)
         if not spec.tools:
             note = (f'\n\n⚠️ Your current model ({spec.name}) does not support tools, '
-                    f'so it cannot search this file. Use /model to switch.')
+                    f'so it cannot search this file.')
         await progress.edit_text(f'File {filename} was processed.\n\nSummary:\n{summary}{note}')
     except BadRequest as e:
         logger.error(f'File download failed: {e}')
@@ -959,6 +1069,7 @@ async def downloader(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 
 @is_authorized
+@_admin_only
 async def list_files_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = get_services(context)
     if services.files_rag is None:
@@ -1007,6 +1118,7 @@ async def _delete_one_file(services, user_id: int, filename: str) -> None:
 
 
 @is_authorized
+@_admin_only
 async def delete_files_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = get_services(context)
     if services.files_rag is None:
@@ -1017,6 +1129,7 @@ async def delete_files_command(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 @is_authorized
+@_admin_only
 async def files_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = get_services(context)
     query = update.callback_query
