@@ -1292,7 +1292,7 @@ async function renderOverview(){
   </div>
   <div class="ov-grid" style="margin-top:14px">
     <section class="card">
-      <div class="card-h"><div class="ci">${icon('i-trend')}</div><div><h2>Audience activity</h2><p>Unique users seen each day · last 7 days</p></div><div class="right"><span class="badge lime">${active7} active</span></div></div>
+      <div class="card-h"><div class="ci">${icon('i-trend')}</div><div><h2>Audience activity</h2><p>Users by last-active day · last 7 days</p></div><div class="right"><span class="badge lime">${active7} active</span></div></div>
       <div class="chart-wrap">${lineChart(act.values,act.labels)}</div>
       <div class="legend"><span><i class="dot"></i>Active users</span><span><i class="dot cyan"></i>Today</span><span style="margin-left:auto;color:var(--muted2)">Peak ${maxDay}/day</span></div>
     </section>
@@ -1327,7 +1327,7 @@ async function renderOverview(){
   <section class="card" style="margin-top:14px">
     <div class="card-h"><div class="ci" style="background:rgba(251,191,36,.12);color:#fcd34d;border-color:rgba(251,191,36,.18)">${icon('i-zap')}</div><div><h2>Insights</h2><p>Small signals that matter today</p></div></div>
     <div class="insight">
-      <div class="ins"><div class="ii">${icon('i-users')}</div><div><b>${active7} of ${s.users.length} users active this week</b><small>${s.users.length?pct(active7,s.users.length)+'% engagement across your audience.':'Invite your first users to see engagement.'}</small></div></div>
+      <div class="ins"><div class="ii">${icon('i-users')}</div><div><b>${active7} of ${s.users.length} users last active this week</b><small>${s.users.length?pct(active7,s.users.length)+'% engagement across your audience.':'Invite your first users to see engagement.'}</small></div></div>
       <div class="ins"><div class="ii" style="background:rgba(52,211,153,.12);color:#6ee7b7">${icon('i-mega')}</div><div><b>${t.delivered} messages delivered</b><small>${t.failed?t.failed+' failed deliveries — open Automation to inspect.':'Zero failed deliveries. Clean run.'}</small></div></div>
       <div class="ins"><div class="ii" style="background:rgba(244,114,182,.12);color:#f9a8d4">${icon('i-calendar')}</div><div><b>${s.schedules.filter(x=>x.enabled).length} active automations</b><small>${s.schedules.length? 'Daily and one-time posts are handled automatically.':'Create a scheduled post to keep groups warm.'}</small></div></div>
       <div class="ins"><div class="ii" style="background:rgba(139,92,246,.15);color:#c4b5fd">${icon('i-bot')}</div><div><b>${esc(s.status?.model||'Model not set')}</b><small>${muted?'Muted groups: '+muted+' — unmute from Audience.':'All groups are listening for the AI.'}</small></div></div>
@@ -3018,12 +3018,12 @@ async function renderAudience(){
         <span style="position:absolute;left:12px;top:50%;transform:translateY(-50%);color:var(--muted2);display:grid">${icon('i-search')}</span>
         <input id="audSearch" placeholder="Search ${tab}…" oninput="renderAudList()" style="padding-left:37px">
       </div>
-      <span class="badge" id="audShown">${tab==='users'?state.users.length:activeGroups().length} shown</span>
+      <span class="badge" id="audShown">${tab==='users'?state.users.filter(u=>u.can_dm!==false).length:activeGroups().length} shown</span>
     </div>
     <div id="audList"></div>
   </section>
   <div class="grid g3" style="margin-top:14px">
-    <div class="card tight"><div class="card-h"><div class="ci">${icon('i-users')}</div><div><h2>Audience reach</h2><p>Total known users</p></div></div><b style="font-size:26px;letter-spacing:-1px" data-count="${state.users.length}">0</b></div>
+    <div class="card tight"><div class="card-h"><div class="ci">${icon('i-users')}</div><div><h2>Audience reach</h2><p>Total known users · ${state.users.filter(u=>u.can_dm!==false).length} can receive DMs</p></div></div><b style="font-size:26px;letter-spacing:-1px" data-count="${state.users.length}">0</b></div>
     <div class="card tight"><div class="card-h"><div class="ci" style="background:rgba(52,211,153,.12);color:#6ee7b7;border-color:rgba(52,211,153,.18)">${icon('i-check')}</div><div><h2>Verified groups</h2><p>Ready for automation</p></div></div><b style="font-size:26px;letter-spacing:-1px" data-count="${activeGroups().filter(g=>g.status==='verified').length}">0</b></div>
     <div class="card tight"><div class="card-h"><div class="ci" style="background:rgba(251,191,36,.12);color:#fcd34d;border-color:rgba(251,191,36,.18)">${icon('i-mute')}</div><div><h2>Muted groups</h2><p>Bot paused by operator</p></div></div><b style="font-size:26px;letter-spacing:-1px" data-count="${activeGroups().filter(g=>g.settings?.bot_muted).length}">0</b></div>
   </div>

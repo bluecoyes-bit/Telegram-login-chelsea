@@ -317,18 +317,26 @@ class DashboardServer:
         return [doc async for doc in cursor]
 
     async def _user_ids(self) -> set[str]:
+        # Identity sources only: a profile, a chat history, a memory, or
+        # a recorded group membership/ownership. The stats collection is
+        # deliberately NOT a source — it is a counter, not evidence of a
+        # real Telegram identity, and a stats-only id (e.g. left behind
+        # by a dashboard/API test call) would otherwise inflate every
+        # audience number with a phantom user.
         parts = await asyncio.gather(
             self._ids_from('users'), self._ids_from('chat_history'),
-            self._ids_from('stats'), self._ids_from('memories', 'user_id'))
+            self._ids_from('memories', 'user_id'))
         ids = set().union(*parts)
-        # Everyone the bot has ever seen in a group (member_ids recorded
-        # on group docs) also belongs in the Audience list, even if they
-        # never opened a private chat.
+        # Everyone the bot has ever seen in a group (member_ids, plus the
+        # owner/whitelist ids recorded on group docs) also belongs in
+        # the Audience list, even if they never opened a private chat.
         try:
             async for doc in self.db.collection('groups').find(
-                    {}, {'member_ids': 1}):
-                for mid in doc.get('member_ids') or []:
-                    ids.add(str(mid))
+                    {}, {'member_ids': 1, 'owner_ids': 1,
+                         'whitelist_ids': 1}):
+                for field in ('member_ids', 'owner_ids', 'whitelist_ids'):
+                    for mid in doc.get(field) or []:
+                        ids.add(str(mid))
         except Exception:
             logger.debug('Could not collect group member ids', exc_info=True)
         # Filter to positive numeric IDs only (real Telegram users)
@@ -5967,10 +5975,14 @@ class DashboardServer:
                                  'speech2text_seconds', 'prompt_tokens',
                                  'completion_tokens', 'images_generated',
                                  'cost_usd')}
+        # Totals cover the audience only: the same _user_ids() set every
+        # other dashboard number uses. Reserved dashboard actors (0/-999)
+        # and stats-only phantom ids therefore never inflate the totals.
+        audience = {str(x) for x in await self._user_ids()}
         users = []
         async for doc in self.db.collection('stats').find({}):
             uid = str(doc.get('_id'))
-            if uid == str(ADMIN_CHAT_USER_ID):
+            if uid not in audience:
                 continue
             for key in totals:
                 totals[key] += float(doc.get(key, 0) or 0)
@@ -5979,7 +5991,7 @@ class DashboardServer:
         users.sort(key=lambda u: u['messages'], reverse=True)
         return self._ok(
             totals=totals,
-            users=len(await self._user_ids()),
+            users=len(audience),
             documents=await self.db.collection('files').count_documents({}),
             chunks=await self.db.count_chunks(),
             memories=await self.db.collection('memories').count_documents({}),

@@ -111,7 +111,7 @@ async def check_user(update: Update, context: ContextTypes.DEFAULT_TYPE,
             logger.info(f'Rate limited user: {user.id} (limit {limit})')
             if reply_target is not None:
                 await reply_target.reply_text(
-                    'You are rate limited. You can check your limits with /limit')
+                    'You are rate limited. Please wait a bit and try again.')
             return False
     return True
 

@@ -56,20 +56,25 @@ COMMAND_SPECS: dict[str, CommandSpec] = {spec.name: spec for spec in (
     CommandSpec('start', 'Start the bot and show the welcome message', '/start [payload]',
                 'Basics', 'both', (ROLE_USER, ROLE_GROUP_OWNER, ROLE_MASTER),
                 args=('payload',), args_help='Optional deep-link payload (e.g. join_...)'),
+    # Only /start (open the chat) and /accept (one-time invite token)
+    # remain available to regular users. Every other command is
+    # admin-only: configured admins, the master owner and group owners.
+    # Regular users simply chat; their behaviour, tools and documents
+    # are controlled from the dashboard.
     CommandSpec('help', 'Show the commands available to you', '/help',
-                'Basics', 'both', (ROLE_USER, ROLE_GROUP_OWNER, ROLE_MASTER)),
+                'Basics', 'both', (ROLE_GROUP_OWNER, ROLE_MASTER)),
     CommandSpec('pdf', 'Send a configured PDF/document', '/pdf [filename]',
-                'Documents', 'both', (ROLE_USER, ROLE_GROUP_OWNER, ROLE_MASTER),
+                'Documents', 'both', (ROLE_GROUP_OWNER, ROLE_MASTER),
                 args=('filename',), args_help='Leave empty to use the default document'),
     CommandSpec('document', 'Send a configured document', '/document [filename]',
-                'Documents', 'both', (ROLE_USER, ROLE_GROUP_OWNER, ROLE_MASTER),
+                'Documents', 'both', (ROLE_GROUP_OWNER, ROLE_MASTER),
                 args=('filename',), args_help='Leave empty to use the default document'),
     CommandSpec('details', 'Show configured details, notes and documents',
                 '/details [filename]', 'Documents', 'both',
-                (ROLE_USER, ROLE_GROUP_OWNER, ROLE_MASTER),
+                (ROLE_GROUP_OWNER, ROLE_MASTER),
                 args=('filename',)),
     CommandSpec('websearch', 'Search the web', '/websearch <query>',
-                'Tools', 'both', (ROLE_USER, ROLE_GROUP_OWNER, ROLE_MASTER),
+                'Tools', 'both', (ROLE_GROUP_OWNER, ROLE_MASTER),
                 args=('query',), args_help='What to search for'),
     CommandSpec('panel', 'Show the admin panel summary', '/panel',
                 'Admin', 'both', (ROLE_GROUP_OWNER, ROLE_MASTER)),
@@ -296,14 +301,15 @@ class CommandCenter:
     # ---- roles ----
 
     async def role_for(self, user_id: int, chat_id: int | str | None = None) -> str:
-        master = self.cfg.telegram.admin_id
-        if master is not None and int(user_id) == int(master):
+        # Every configured admin id (admin_id plus admin_ids) is a master
+        # owner — the same set the Telegram command menu is scoped to.
+        if int(user_id) in self._admin_ids():
             return ROLE_MASTER
         # The dashboard acts as the operator. When no Telegram admin id is
-        # configured, its reserved local actors (0 in commands, -999 in the
-        # dashboard) are the master owner. Real Telegram user ids are
-        # positive, so these never grant a real user rights.
-        if master is None and int(user_id) in (0, -999):
+        # configured at all, its reserved local actors (0 in commands,
+        # -999 in the dashboard) are the master owner. Real Telegram user
+        # ids are positive, so these never grant a real user rights.
+        if not self._admin_ids() and int(user_id) in (0, -999):
             return ROLE_MASTER
         if await self.groups.is_global_owner(user_id):
             return ROLE_GROUP_OWNER
@@ -372,9 +378,12 @@ class CommandCenter:
         # permissions that the actor does not actually have.
         ctx.role = await self.role_for(ctx.actor_id, ctx.chat_id)
         if ctx.role not in settings['roles']:
-            return CommandResult(
-                False, f'You do not have permission to run /{name}.', name,
-                executed=False)
+            # /help for a regular user is answered with silence: no denial
+            # text that advertises the command back at them, and never a
+            # command list. Every other denial stays explicit.
+            denial = '' if name == 'help' \
+                else f'You do not have permission to run /{name}.'
+            return CommandResult(False, denial, name, executed=False)
 
         if spec.scope == 'group' and ctx.chat_type not in ('group', 'supergroup'):
             return CommandResult(False, f'/{name} must be run inside a group.', name,

@@ -3752,6 +3752,120 @@ async def test_group_transcript_capture_flushes_to_rag_index(db):
     assert blob and b'hello 19' in blob
 
 
+async def test_group_system_prompt_applies_in_group_scope(db):
+    '''The storage scope 'group:<id>' must be treated as the group chat
+    by prompt_block: group system prompt and reply-mode behaviour lines
+    reach the prompt (previously they silently dropped out).'''
+    persona = PersonaStore(db)
+    await persona.save_persona({
+        'master_prompt': 'You are Jazmin, a friendly virtual agent.',
+        'system_prompts': {'group': 'GROUPMARKER stay on topic here.',
+                           'private': ''},
+        'language': 'English'})
+    await persona.save_behaviour({'reply_mode': 'mentions'})
+    block = await persona.prompt_block(
+        scope='group:-100999', group={'group_mode': 'mentions'})
+    assert 'You are Jazmin' in block
+    assert 'GROUPMARKER stay on topic here.' in block
+    assert 'Reply mode: mentions' in block
+
+
+async def test_current_prompt_reaches_model_in_group_and_private_turns(db):
+    '''The current (configured) prompt is actually implemented end to
+    end: the system message handed to the engine carries the master
+    prompt in both group and private turns, with group-only
+    instructions scoped to group turns.'''
+    from tests.test_agent import text_result
+
+    persona = PersonaStore(db)
+    await persona.save_persona({
+        'name': 'Jazmin',
+        'master_prompt': 'You are Jazmin, a friendly virtual agent.',
+        'system_prompts': {'group': 'GROUPMARKER only in groups.',
+                           'private': ''}})
+    manager, registry = make_manager(
+        db, [text_result('group hi'), text_result('private hi')],
+        persona=persona)
+    await manager.process_text(
+        4242, 'Describe your bot once', scope='group:-100999',
+        history_id=-100999, group={'group_mode': 'mentions'})
+    group_system = registry.engines['primary'].calls[0]['messages'][0]['content']
+    assert 'You are Jazmin, a friendly virtual agent.' in group_system
+    assert 'GROUPMARKER only in groups.' in group_system
+    await manager.process_text(4242, 'Describe your bot once')
+    private_system = registry.engines['primary'].calls[1]['messages'][0]['content']
+    assert 'You are Jazmin, a friendly virtual agent.' in private_system
+    assert 'GROUPMARKER' not in private_system
+
+
+async def test_admin_group_message_flushes_immediately_and_persists(db):
+    '''An admin's group message is flushed to knowledge right away (not
+    left in the RAM buffer until 20 messages / 5 minutes) and kept in
+    the long-lived admin-statements doc, outside the rolling
+    transcript window. Regular messages stay out of that doc.'''
+    from types import SimpleNamespace
+
+    import sirchatalot.tg.handlers as handlers
+    processed = []
+
+    class StubRag:
+        async def process_text(self, text, user_id=None, filename=None):
+            processed.append((user_id, filename, text))
+            return True
+
+    services = SimpleNamespace(db=db, files_rag=StubRag())
+    chat = SimpleNamespace(id=-100888)
+    admin_sender = SimpleNamespace(id=9999, first_name='Boss',
+                                   username='boss')
+    await handlers._capture_group_message(
+        services, chat, admin_sender, 'only admins post links here',
+        admin=True)
+    assert any(fn == 'admin-statements.txt' for _, fn, _ in processed)
+    blob = await db.get_document('group:-100888', 'admin-statements.txt')
+    assert blob and b'only admins post links here' in blob
+    regular = SimpleNamespace(id=3131, first_name='Asha', username='asha')
+    await handlers._capture_group_message(
+        services, chat, regular, 'assalamualaikum everyone')
+    blob = await db.get_document('group:-100888', 'admin-statements.txt')
+    assert b'assalamualaikum' not in blob
+
+
+async def test_group_knowledge_injected_in_normal_group_turn(db):
+    '''Ordinary group turns (not just all_except_admins grounded ones)
+    retrieve this group's recorded statements as background context,
+    and the injection is suppressed when RAG is off for the user.'''
+    from types import SimpleNamespace
+
+    from tests.test_agent import text_result
+
+    class StubRag:
+        async def semantic_search(self, text, user_id=None, n_results=None,
+                                  **kwargs):
+            assert user_id == 'group:-100999'
+            return [SimpleNamespace(
+                document='Boss: meetings start at 9pm sharp',
+                filename='admin-statements.txt', distance=0.1)]
+
+    await db.upsert_file('group:-100999', 'admin-statements.txt',
+                         'Admin statements', True)
+    manager, registry = make_manager(
+        db, [text_result('meetings at 9'), text_result('plain')],
+        persona=PersonaStore(db))
+    manager.files_rag = StubRag()
+    await manager.process_text(
+        111, 'when does the meeting start?', scope='group:-100999',
+        history_id=-100999, group={'group_mode': 'mentions'})
+    system = registry.engines['primary'].calls[0]['messages'][0]['content']
+    assert 'Group knowledge recorded in this group' in system
+    assert 'meetings start at 9pm sharp' in system
+    await manager.process_text(
+        111, 'when does the meeting start?', scope='group:-100999',
+        history_id=-100999, group={'group_mode': 'mentions'},
+        disabled_tools={'semantic_search'})
+    system = registry.engines['primary'].calls[1]['messages'][0]['content']
+    assert 'Group knowledge recorded' not in system
+
+
 async def test_users_list_includes_group_member_ids(api, db):
     '''Everyone the bot has seen — including group-only members who never
     opened a private chat — appears in the Audience users list.'''
@@ -4568,7 +4682,8 @@ async def test_websearch_command_uses_existing_search_engine(db):
                         persona=persona, groups=groups, commands=center,
                         web_search=FakeWebSearch())
     center.services = services
-    result = await center.execute('websearch', ctx(42, args=['acme']))
+    # /websearch is admin-only now; the configured admin (999) runs it.
+    result = await center.execute('websearch', ctx(999, args=['acme']))
     assert result.ok
     assert calls == ['acme']
     assert 'https://acme.test' in result.text
@@ -4585,6 +4700,98 @@ async def test_customer_help_sends_no_commands(db):
     assert result.text == ''
     admin = await center.execute('help', ctx(999))
     assert '/websearch' in admin.text
+
+
+async def test_general_user_cannot_run_admin_commands(db):
+    '''Customer-facing commands are admin-only now: a regular user gets
+    no execution (and /help stays completely silent), while a group
+    owner — an administrator — is not permission-denied.'''
+    center, persona, groups, cfg = make_center(db)
+    for name in ('help', 'pdf', 'document', 'details', 'websearch'):
+        result = await center.execute(
+            name, ctx(42, args=['x'] if name == 'websearch' else []))
+        assert not result.ok and not result.executed, name
+    assert (await center.execute('help', ctx(42))).text == ''
+    denied = await center.execute('websearch', ctx(42, args=['acme']))
+    assert 'permission' in denied.text.casefold()
+    await groups.add_global_owner(777)
+    owner_result = await center.execute('websearch', ctx(777, args=['acme']))
+    assert 'permission' not in owner_result.text.casefold()
+
+
+async def test_secondary_configured_admin_is_master(db):
+    '''admin_ids entries are master admins too, and the reserved
+    dashboard actors stop being master once any admin is configured.'''
+    cfg = make_config(telegram={'token': 't', 'admin_ids': [555]})
+    center = CommandCenter(cfg, db, PersonaStore(db), GroupStore(db))
+    assert await center.role_for(555) == ROLE_MASTER
+    assert await center.role_for(999) == ROLE_USER
+    assert await center.role_for(0) == ROLE_USER
+    help_result = await center.execute('help', ctx(555))
+    assert 'Available commands' in help_result.text
+
+
+async def test_non_spec_telegram_commands_are_admin_only(db):
+    '''Slash commands outside the Command Center (/statistics,
+    /imagine, ...) are admin-gated too: regular users get no reply and
+    no service call, configured admins and global owners run them.'''
+    from sirchatalot.tg import handlers
+
+    center, persona, groups, cfg = make_center(db)
+
+    class StubChat:
+        def __init__(self):
+            self.stats_calls = []
+
+        async def stats_text(self, uid):
+            self.stats_calls.append(uid)
+            return 'stats'
+
+        async def imagine(self, uid, prompt):
+            return (None, 'should not run')
+
+    chat = StubChat()
+    services = Services(cfg=cfg, db=db, registry=None, chat=chat,
+                        persona=persona, groups=groups, commands=center)
+    context = FakeContext(services)
+    assert await handlers._actor_is_admin(
+        FakeUpdate('/statistics', 42), context) is False
+    assert await handlers._actor_is_admin(
+        FakeUpdate('/statistics', 999), context) is True
+    await groups.add_global_owner(777)
+    assert await handlers._actor_is_admin(
+        FakeUpdate('/statistics', 777), context) is True
+
+    upd = FakeUpdate('/statistics', 42)
+    await handlers.statistics_command(upd, context)
+    assert upd.message.replies == [] and chat.stats_calls == []
+
+    upd = FakeUpdate('/statistics', 999)
+    await handlers.statistics_command(upd, context)
+    assert chat.stats_calls == [999] and upd.message.replies == ['stats']
+
+    upd = FakeUpdate('/imagine a cat', 42)
+    await handlers.imagine_command(upd, context)
+    assert upd.message.replies == []
+
+
+async def test_audience_ids_ignore_stats_only_phantoms(api, db):
+    '''A stats-only id (no profile/history/memory/membership) is not an
+    audience user, and statistics totals cover audience ids only —
+    reserved dashboard actors never inflate the numbers.'''
+    await db.set_user_identity(111, 'Real User', 'real')
+    await db.collection('stats').update_one(
+        {'_id': 111}, {'$set': {'messages_sent': 3}}, upsert=True)
+    await db.collection('stats').update_one(
+        {'_id': 222}, {'$set': {'messages_sent': 5}}, upsert=True)
+    await db.collection('stats').update_one(
+        {'_id': 0}, {'$set': {'messages_sent': 7}}, upsert=True)
+    users = await (await api.get('/api/users')).json()
+    ids = {u['id'] for u in users['users']}
+    assert '111' in ids and '222' not in ids and '0' not in ids
+    stats = await (await api.get('/api/statistics')).json()
+    assert stats['users'] == len(ids)
+    assert stats['totals']['messages_sent'] == 3
 
 
 def test_websearch_handler_registered():

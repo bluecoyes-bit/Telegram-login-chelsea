@@ -202,6 +202,18 @@ class PersonaStore:
                            full_memory: bool = False,
                            style_name: str | None = None) -> str:
         '''Build the editable persona/behaviour/learning block for a chat.'''
+        # Callers pass storage scopes ('group:<chat_id>', 'session:<id>');
+        # the prompt only knows the two chat kinds. Normalize here so the
+        # group system prompt, reply-mode lines and private-memory rules
+        # actually apply in group turns (previously 'group:<id>' never
+        # matched and group behaviour silently dropped out of the prompt).
+        scope_text = str(scope or 'private')
+        if scope_text.startswith('group'):
+            scope = 'group'
+        elif scope_text.startswith('session:'):
+            scope = 'private'
+        else:
+            scope = scope_text
         persona = await self.get_persona()
         behaviour = await self.get_behaviour()
         learning = await self.get_learning()
