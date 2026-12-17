@@ -4892,7 +4892,8 @@ class DashboardServer:
                       username=str(profile.get('username') or ''))
         rendered, html_mode = welcome_mod.render_welcome_text(
             text, user=user_ns, group_name=str(
-                (await store.get_group(chat_int) or {}).get('title') or ''))
+                (await store.get_group(chat_int) or {}).get('title') or ''),
+            force_html=True)
         bot = getattr(self.application, 'bot', None)
         if bot is None:
             return self._fail('Telegram bot is not ready', 503)
@@ -4984,20 +4985,24 @@ class DashboardServer:
                 {'_id': {'$in': member_ids}}):
             profiles[doc.get('_id')] = doc
         template = text.replace('\\n', '\n')
+        # Tag-all ALWAYS mentions by tg://user?id= link: a member with no
+        # username gets name/ID label linked to their numeric id, so the
+        # ping lands regardless of how the operator wrote the template.
+        # Plain-text mentions (@username / bare names) never ping members
+        # without usernames, which is exactly the bug this replaces.
+        # The operator's own message text is still escaped in HTML mode
+        # (values below are escaped too), simple <b>/<i>/<a> tags in the
+        # template keep working, and {mention} still expands in place.
         has_mention = '{mention}' in template
-        html_mode = has_mention or bool(
-            re.search(r'<\/?(b|i|u|s|code|pre|a)\b', template))
+        html_mode = True
+        rendered_template = _html.escape(template)
         mentions = []
         for mid in member_ids:
             profile = profiles.get(mid) or {}
             name = str(profile.get('full_name') or '') \
                 or str(profile.get('username') or '') or f'User {mid}'
-            username = str(profile.get('username') or '')
-            if html_mode:
-                mentions.append(
-                    f'<a href="tg://user?id={mid}">{_html.escape(name)}</a>')
-            else:
-                mentions.append(f'@{username}' if username else name)
+            mentions.append(
+                f'<a href="tg://user?id={mid}">{_html.escape(name)}</a>')
         group_name = str(group.get('title') or '')
         member_count = len(member_ids)
         get_count = getattr(bot, 'get_member_count', None)
@@ -5011,13 +5016,13 @@ class DashboardServer:
         def render_chunk(chunk_mentions):
             values = {
                 '{mention}': ', '.join(chunk_mentions),
-                '{group_name}': _html.escape(group_name) if html_mode else group_name,
+                '{group_name}': _html.escape(group_name),
                 '{member_count}': str(member_count),
                 '{first_name}': '',
                 '{last_name}': '',
                 '{username}': '',
             }
-            rendered = template
+            rendered = rendered_template
             for token, value in values.items():
                 rendered = rendered.replace(token, value)
             if not has_mention:
