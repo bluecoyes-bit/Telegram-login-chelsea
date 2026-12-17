@@ -4121,6 +4121,9 @@ async def test_group_tag_user_endpoint(api, db):
     calls = [kw for kind, kw in api.moderation_calls if kind == 'send_message']
     assert calls and calls[-1]['chat_id'] == -100999000
     assert 'Nia' in calls[-1]['text']
+    # Tag-in-group always renders in HTML link mode (mention by id), so
+    # members without a username still get pinged.
+    assert calls[-1]['parse_mode'] == 'HTML'
     button = calls[-1]['reply_markup'].inline_keyboard[0][0]
     assert button.text == 'Bot start karo 💬'
     assert button.url == 'https://t.me/Jazzudi_bot?start=dm_3131'
@@ -4162,14 +4165,25 @@ async def test_group_tag_all_endpoint(api, db):
     assert button.text == 'Jazmin se baat kro 💬'
     assert button.url == 'https://t.me/Jazzudi_bot?start=welcome_100999111'
 
-    # No {mention} in template: mentions are prefixed in plain mode.
+    # No {mention} in template: mentions are STILL prefixed as tg://
+    # id-links in HTML mode — plain @username/bare-name text never pings
+    # members without usernames, so it is never sent any more. A member
+    # with no username (5353) is linked by id with their name as label.
+    await db.set_user_identity(5353, 'NoUser Name', '')
+    await db.collection('groups').update_one(
+        {'_id': '-100999111'},
+        {'$set': {'member_ids': [5151, 5252, 5353, 999]}})
     resp2 = await api.post('/api/groups/-100999111/tag-all', json={
         'text': 'Hello sabko!', 'button_label': 'Start karo'})
     assert resp2.status == 200
+    body2 = await resp2.json()
+    assert body2['tagged'] == 3
     calls = [kw for kind, kw in api.moderation_calls if kind == 'send_message']
-    assert calls[-1]['text'].startswith('@nia, @ravi')
-    assert 'Hello sabko!' in calls[-1]['text']
-    assert calls[-1]['parse_mode'] is None
+    plain_text = calls[-1]['text']
+    assert plain_text.startswith('<a href="tg://user?id=5151">Nia Patel</a>')
+    assert '<a href="tg://user?id=5353">NoUser Name</a>' in plain_text
+    assert 'Hello sabko!' in plain_text
+    assert calls[-1]['parse_mode'] == 'HTML'
 
     bad = await api.post('/api/groups/-100999111/tag-all', json={'text': ''})
     assert bad.status == 400

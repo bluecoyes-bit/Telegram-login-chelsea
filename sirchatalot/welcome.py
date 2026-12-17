@@ -46,22 +46,30 @@ def _user_field(user, name, default=''):
 
 
 def render_welcome_text(template: str, *, user=None, group_name: str = '',
-                        member_count=None) -> tuple[str, bool]:
+                        member_count=None, force_html: bool = False) -> tuple[str, bool]:
     '''Render one welcome template. Returns (text, html_mode).
 
     HTML mode is used when the template uses {mention} or simple HTML
     tags; variable values are always escaped in that mode so a crafted
-    name cannot break the markup.'''
+    name cannot break the markup. ``force_html`` (used by the
+    dashboard's Tag-in-group action) always renders {mention} as a
+    tg://user?id= link so members without a username still get pinged;
+    only the template's own text is escaped around it.'''
     # Operators often type literal "\n" sequences in the dashboard;
     # turn them into real line breaks so the sent message formats the
     # way the preview shows. Real newlines from the textarea pass through.
-    template = str(template or '').replace('\\n', '\n')
+    raw_template = str(template or '').replace('\\n', '\n')
+    template = raw_template
     first = str(_user_field(user, 'first_name'))
     last = str(_user_field(user, 'last_name'))
     username = str(_user_field(user, 'username'))
     user_id = _user_field(user, 'id', None)
-    html_mode = '{mention}' in template or bool(
+    html_mode = force_html or '{mention}' in template or bool(
         re.search(r'<\/?(b|i|u|s|code|pre|a)\b', template))
+    if force_html:
+        # Operator text is plain text here: escape it so only the
+        # mention links (and escaped values) form live markup.
+        template = html.escape(raw_template)
     mention_name = first or username or 'there'
     if html_mode:
         mention = (f'<a href="tg://user?id={user_id}">'
