@@ -217,11 +217,19 @@ async def apply_overrides(cfg, db: Database) -> None:
         except Exception:
             logger.warning('Could not restore telegram network settings')
     # Feature toggles are applied to the config object, so build_services()
-    # naturally creates only the enabled services.
+    # naturally creates only the enabled services. A "true" flag also
+    # restores the default section when the env-only bootstrap config did
+    # not carry it (e.g. web/files toggled on from the dashboard), so the
+    # toggle still holds after a restart.
     features = overrides.get('features') or {}
     for name in ('files', 'memory', 'web', 'image_generation', 'audio'):
         if features.get(name) is False and getattr(cfg, name) is not None:
             setattr(cfg, name, None)
+        elif features.get(name) is True and getattr(cfg, name) is None:
+            from sirchatalot.config import default_feature_config
+            default = default_feature_config(name)
+            if default is not None:
+                setattr(cfg, name, default)
 
 
 class DashboardServer:
@@ -1369,6 +1377,23 @@ class DashboardServer:
         return width, height
 
     @staticmethod
+    def _graph_output_size(graph, width, height) -> tuple:
+        '''Dimensions the built graph will actually render. Our model-family
+        builders round to their schema requirement (multiples of 16), so the
+        recorded/persisted size must follow the graph rather than the
+        pre-rounding request.'''
+        try:
+            nodes = graph.get('nodes') if isinstance(graph, dict) else None
+            denoise = nodes.get('denoise') if isinstance(nodes, dict) else None
+            if isinstance(denoise, dict):
+                w, h = denoise.get('width'), denoise.get('height')
+                if isinstance(w, int) and isinstance(h, int):
+                    return w, h
+        except Exception:
+            pass
+        return width, height
+
+    @staticmethod
     def _adapt_invoke_graph(graph: dict, prompt: str,
                             negative: str = '', width: int = 1024,
                             height: int = 1024) -> dict:
@@ -1861,6 +1886,11 @@ class DashboardServer:
             loader['qwen3_source_model'] = ident(enc)
         if vae:
             loader['vae_model'] = ident(vae)
+
+        def dim16(v):
+            # z_image_denoise width/height must be multiples of 16.
+            return max(256, (int(v) + 8) // 16 * 16)
+
         nodes = {
             'loader': loader,
             'enc_pos': {'id': 'enc_pos', 'type': 'z_image_text_encoder',
@@ -1870,7 +1900,7 @@ class DashboardServer:
             'denoise': {'id': 'denoise', 'type': 'z_image_denoise',
                         'steps': 8, 'guidance_scale': 1.0,
                         'seed': secrets.randbelow(2 ** 31),
-                        'width': width, 'height': height,
+                        'width': dim16(width), 'height': dim16(height),
                         'scheduler': 'euler', 'add_noise': True},
             'l2i': {'id': 'l2i', 'type': 'z_image_l2i'},
             'save': {'id': 'save', 'type': 'save_image'},
@@ -2051,6 +2081,8 @@ class DashboardServer:
                 models, prompt, negative,
                 disc.get('model_id_fields') or [], configured_key,
                 width, height)
+        if graph is not None and (want_flux3 or want_zimage):
+            width, height = self._graph_output_size(graph, width, height)
         if graph is None:
             graph, gerr = await self._invokeai_workflow_graph(
                 base, disc, self._workflow_prefer_for_base(conf_base))
@@ -2497,6 +2529,28 @@ class DashboardServer:
 
     # -- research sources (existing RAG + web search) --
 
+    _CAMPAIGN_PLACEHOLDER_RE = re.compile(r'\[[^\[\]]*\]')
+    _CAMPAIGN_PLACEHOLDER_VALUES = frozenset({
+        'coming soon', 'tbd', 'tba', 'todo', 'to be announced',
+        'placeholder', 'n/a', 'na', 'none', 'unknown', 'agent',
+    })
+
+    @staticmethod
+    def _campaign_clean_company_text(value) -> str:
+        '''Drop unfilled template placeholders (e.g. "[Company description]",
+        "Coming soon") from operator-configured company settings so they are
+        never presented to the model as verified facts. Real values pass
+        through untouched.'''
+        text = str(value or '').strip()
+        if not text:
+            return ''
+        if DashboardServer._CAMPAIGN_PLACEHOLDER_RE.search(text):
+            return ''
+        if text.casefold().strip(' .:-') in \
+                DashboardServer._CAMPAIGN_PLACEHOLDER_VALUES:
+            return ''
+        return text
+
     async def _campaign_rag_facts(self, queries: list) -> list:
         services = self._services()
         rag = getattr(services, 'files_rag', None) if services else None
@@ -2592,6 +2646,8 @@ class DashboardServer:
                 models, prompt, negative,
                 disc.get('model_id_fields') or [], configured_key,
                 width, height)
+        if graph is not None and (want_flux3 or want_zimage):
+            width, height = self._graph_output_size(graph, width, height)
         if graph is None:
             graph, gerr = await self._invokeai_workflow_graph(
                 base, disc, self._workflow_prefer_for_base(conf_base))
@@ -2668,11 +2724,11 @@ class DashboardServer:
         lines = []
         for key, label in (('name', 'Company name'), ('role', 'About'),
                            ('notes', 'Notes')):
-            value = str(company.get(key) or '').strip()
+            value = self._campaign_clean_company_text(company.get(key))
             if value:
                 lines.append(f'{label}: {value}')
         for fact in (company.get('facts') or []):
-            fact = str(fact).strip()
+            fact = self._campaign_clean_company_text(fact)
             if fact:
                 lines.append(f'Configured fact: {fact}')
         language = str(persona.get('language') or '').strip()
@@ -2701,11 +2757,41 @@ class DashboardServer:
                              'settings — treat as verified):\n' +
                              '\n'.join(f'- {ln}' for ln in company_lines) + '\n')
 
+        def rag_knowledge_block(excerpts, max_len=400, limit=5):
+            cleaned = []
+            for item in excerpts or []:
+                text = self._campaign_str(
+                    item.get('text') if isinstance(item, dict) else item)
+                text = text[:max_len].strip()
+                if text:
+                    cleaned.append(text)
+            if not cleaned:
+                return ''
+            return ('\nCompany knowledge base excerpts (authoritative '
+                    'company knowledge):\n' +
+                    '\n'.join(f'- {t}' for t in cleaned[:limit]) + '\n')
+
+        def knowledge_queries(brief=None):
+            brief = brief or {}
+            queries = []
+            for q in (prompt, brief.get('product'), brief.get('objective'),
+                      brief.get('audience')):
+                q = self._campaign_str(q)
+                if q and q not in queries:
+                    queries.append(q)
+            return queries
+
         if phase == 'understand':
+            rag_facts = await self._campaign_rag_facts([prompt])
+            knowledge = company_block + rag_knowledge_block(rag_facts)
             data = await self._campaign_llm_json(
                 'You are a senior advertising strategist. Analyse a '
-                'promotional campaign request and return a brief.',
-                f'User request: {prompt}{extra}{company_block}\nIdentify the campaign '
+                'promotional campaign request and return a brief. Configured '
+                'company details and knowledge base excerpts are '
+                'authoritative: resolve ambiguous names, abbreviations or '
+                'product references from them rather than an unrelated '
+                'industry, and never invent company facts.',
+                f'User request: {prompt}{extra}{knowledge}\nIdentify the campaign '
                 'objective, target audience, product/service, promotional '
                 'angle and one key message. Return JSON keys: objective, '
                 'audience, product, angle, key_message (short strings).',
@@ -2715,12 +2801,7 @@ class DashboardServer:
 
         if phase == 'research':
             brief = (phases.get('understand') or {}).get('output') or {}
-            queries = []
-            for q in (prompt, brief.get('product'), brief.get('objective'),
-                      brief.get('audience')):
-                q = self._campaign_str(q)
-                if q and q not in queries:
-                    queries.append(q)
+            queries = knowledge_queries(brief)
             rag_facts = await self._campaign_rag_facts(queries)
             web_facts = []
             if not rag_facts and not company_lines:
@@ -2739,7 +2820,8 @@ class DashboardServer:
             data = await self._campaign_llm_json(
                 'You separate verified company facts from external web '
                 'information. Never invent features, pricing, offers or '
-                'statistics.',
+                'statistics. Verified facts must describe this company\'s '
+                'actual business, not an unrelated industry.',
                 f'Campaign request: {prompt}\nBrief: {json.dumps(brief)}\n\n'
                 f'VERIFIED company facts:\n{verified_block}\n\n'
                 f'EXTERNAL web information:\n{web_block}\n\n'
@@ -2748,11 +2830,16 @@ class DashboardServer:
                 'mark clearly as external), notes (one short string). If a '
                 'source block is empty, its list must be empty.',
                 max_tokens=2000)
+            extracted = [self._campaign_clean_company_text(f) for f in
+                         self._campaign_str_list(data.get('verified_facts'))]
+            extracted = [f for f in extracted if f]
+            authoritative = list(company_lines) + [
+                f['text'][:300] for f in rag_facts]
             return {
-                'verified_facts': self._campaign_str_list(data.get('verified_facts')) or
-                    list(company_lines) + [f['text'][:300] for f in rag_facts],
+                'verified_facts': extracted or authoritative,
                 'external_facts': self._campaign_str_list(data.get('external_facts')) or
                     [f['text'][:300] for f in web_facts],
+                'rag_excerpts': [f['text'][:600] for f in rag_facts[:5]],
                 'notes': self._campaign_str(data.get('notes')),
                 'rag_hits': len(rag_facts), 'web_used': bool(web_facts),
             }
@@ -2761,22 +2848,45 @@ class DashboardServer:
         if phase == 'text':
             brief = (phases.get('understand') or {}).get('output') or {}
             research = (phases.get('research') or {}).get('output') or {}
-            verified = research.get('verified_facts') or []
-            external = research.get('external_facts') or []
-            facts_block = ('Verified company facts you MAY use:\n' +
-                           '\n'.join(f'- {f}' for f in verified) or
-                           'Verified company facts you MAY use:\n(none — '
-                           'do not invent any company features, pricing or offers)')
+            verified = [self._campaign_clean_company_text(f) for f in
+                        self._campaign_str_list(research.get('verified_facts'))]
+            verified = [f for f in verified if f]
+            external = self._campaign_str_list(research.get('external_facts'))
+            rag_excerpts = self._campaign_str_list(
+                research.get('rag_excerpts'))
+            if not rag_excerpts:
+                rag_facts = await self._campaign_rag_facts(
+                    knowledge_queries(brief))
+                rag_excerpts = [f['text'][:600] for f in rag_facts[:5]]
+            sections = []
+            if company_lines:
+                sections.append('Configured company details (authoritative — '
+                                'use these):\n' +
+                                '\n'.join(f'- {ln}' for ln in company_lines))
+            rag_section = rag_knowledge_block(rag_excerpts)
+            if rag_section:
+                sections.append(rag_section.strip())
+            if verified:
+                sections.append('Verified company facts you MAY use:\n' +
+                                '\n'.join(f'- {f}' for f in verified))
+            if not sections:
+                sections.append('Verified company facts you MAY use:\n'
+                                '(none — do not invent any company features, '
+                                'pricing or offers)')
+            facts_block = '\n\n'.join(sections)
             if external:
-                facts_block += ('\nExternal (unverified, general context only):\n' +
+                facts_block += ('\n\nExternal (unverified, general context '
+                                'only):\n' +
                                 '\n'.join(f'- {f}' for f in external))
             lang_phrase = persona_language or \
                 'the same language as the user\'s request'
             data = await self._campaign_llm_json(
                 'You are a professional advertising copywriter. Write '
                 f'polished promotional copy in {lang_phrase}. Company facts '
-                'must come only from the verified facts given; never invent '
-                'features, pricing, offers or statistics.',
+                'must come only from the authoritative details and verified '
+                'facts given; never invent features, pricing, offers or '
+                'statistics, and never switch the company into an unrelated '
+                'industry.',
                 f'User request: {prompt}{extra}\nBrief: {json.dumps(brief)}\n\n'
                 f'{facts_block}\n\nReturn JSON keys: headline (short, punchy), '
                 'copy (2–4 short paragraphs of promotional text), benefits '
@@ -2794,6 +2904,14 @@ class DashboardServer:
         if phase == 'visual':
             brief = (phases.get('understand') or {}).get('output') or {}
             text_out = (phases.get('text') or {}).get('output') or {}
+            research = (phases.get('research') or {}).get('output') or {}
+            rag_excerpts = self._campaign_str_list(
+                research.get('rag_excerpts'))
+            if not rag_excerpts:
+                rag_facts = await self._campaign_rag_facts(
+                    knowledge_queries(brief))
+                rag_excerpts = [f['text'][:600] for f in rag_facts[:5]]
+            knowledge = company_block + rag_knowledge_block(rag_excerpts)
             data = await self._campaign_llm_json(
                 'You are a visual creative director and image-prompt '
                 'engineer for a text-to-image model. Create an independent '
@@ -2801,8 +2919,10 @@ class DashboardServer:
                 'image prompt; translate the message into a scene. Keep the '
                 'image free of readable text, letters and logos rendered by '
                 'the model; leave clean negative space where typography or '
-                'a logo can be added later.',
-                f'Campaign request: {prompt}{extra}{company_block}\nBrief: {json.dumps(brief)}\n'
+                'a logo can be added later. The scene must reflect the '
+                'company\'s actual business from the company details and '
+                'knowledge base, never an unrelated industry.',
+                f'Campaign request: {prompt}{extra}{knowledge}\nBrief: {json.dumps(brief)}\n'
                 f'Promotional headline: {text_out.get("headline") or ""}\n'
                 f'Main copy (for message context only, do not transcribe): '
                 f'{(text_out.get("copy") or "")[:600]}\n\n'
@@ -3869,9 +3989,9 @@ class DashboardServer:
             original = getattr(load_config(), attr, None)
         except Exception:
             original = None
-        if original is None and attr == 'web':
-            from sirchatalot.config import WebConfig
-            original = WebConfig()
+        if original is None:
+            from sirchatalot.config import default_feature_config
+            original = default_feature_config(attr)
         return original
 
     async def features_save(self, request):
@@ -4071,26 +4191,11 @@ class DashboardServer:
                                'distance': h.distance} for h in (hits or [])])
 
     async def rag_reindex(self, request):
-        from sirchatalot.app import _document_text, embeddings_fingerprint
+        from sirchatalot.app import embeddings_fingerprint, reindex_registered_documents
         services = self._services()
         if services is None or services.files_rag is None:
             return self._fail('RAG is not enabled')
-        ok = failed = missing = 0
-        for owner in await self.db.list_file_owners():
-            if owner == 'chatlogs':
-                continue
-            for entry in await self.db.list_files(owner):
-                filename = entry['filename']
-                text = await _document_text(services, owner, filename,
-                                            './data/files')
-                if not text:
-                    missing += 1
-                    continue
-                if await services.files_rag.process_text(
-                        text, user_id=owner, filename=filename):
-                    ok += 1
-                else:
-                    failed += 1
+        ok, missing, failed = await reindex_registered_documents(services)
         if self.cfg.files:
             await self.db.set_meta('embeddings_fingerprint',
                                    embeddings_fingerprint(self.cfg))

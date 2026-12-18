@@ -697,11 +697,17 @@ async def _flush_group_transcript(services, chat_id) -> None:
         logger.debug('Could not store group transcript', exc_info=True)
         return
     rag = getattr(services, 'files_rag', None)
+    indexed = False
     if rag is not None:
         try:
-            await rag.process_text(combined, user_id=owner, filename=filename)
+            indexed = bool(await rag.process_text(
+                combined, user_id=owner, filename=filename))
         except Exception:
             logger.debug('Could not index group transcript', exc_info=True)
+    try:
+        await db.upsert_file(owner, filename, '', indexed)
+    except Exception:
+        logger.debug('Could not register group transcript file', exc_info=True)
     if admin_lines:
         # Long-lived admin memory for this group, indexed under the same
         # group owner so group turns can retrieve it.
@@ -719,10 +725,21 @@ async def _flush_group_transcript(services, chat_id) -> None:
                 combined_admin.encode('utf-8'),
                 source='group-admin-statements', register=True,
                 replace=True)
+            admin_indexed = False
             if rag is not None:
-                await rag.process_text(
-                    combined_admin, user_id=owner,
-                    filename=GROUP_ADMIN_STATEMENTS_FILE)
+                try:
+                    admin_indexed = bool(await rag.process_text(
+                        combined_admin, user_id=owner,
+                        filename=GROUP_ADMIN_STATEMENTS_FILE))
+                except Exception:
+                    logger.debug('Could not index group admin statements',
+                                 exc_info=True)
+            try:
+                await db.upsert_file(
+                    owner, GROUP_ADMIN_STATEMENTS_FILE, '', admin_indexed)
+            except Exception:
+                logger.debug('Could not register group admin statements',
+                             exc_info=True)
         except Exception:
             logger.debug('Could not store group admin statements',
                          exc_info=True)

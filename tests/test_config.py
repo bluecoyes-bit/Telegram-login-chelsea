@@ -36,6 +36,11 @@ def test_missing_default_config_boots_from_env(monkeypatch):
     cfg = load_config()
     assert cfg.telegram.token == '123:abc'
     assert cfg.default_model in [m.name for m in cfg.models]
+    # RAG/knowledge base is available out of the box with local embeddings
+    # and a threshold that also allows lexical retrieval.
+    assert cfg.files is not None
+    assert cfg.files.embeddings.provider == 'local'
+    assert cfg.files.max_distance == 1.0
 
 
 def test_invalid_yaml(tmp_path):

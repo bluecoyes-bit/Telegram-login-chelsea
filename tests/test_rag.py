@@ -63,6 +63,42 @@ async def test_other_users_files_invisible(rag):
     assert hits == []
 
 
+class FailingEmbeddings:
+    async def get_embeddings(self, texts):
+        raise RuntimeError('embedding service offline')
+
+    async def get_embedding(self, text):
+        raise RuntimeError('embedding service offline')
+
+
+async def test_lexical_fallback_without_embeddings(db):
+    '''Without an embedding service the chunks are still stored and lexical
+    retrieval finds them at the default max_distance=1.0 threshold.'''
+    cfg = FilesConfig.model_validate({
+        'embeddings': {'provider': 'local'}, 'max_distance': 1.0})
+    rag = FilesRAG(cfg, FailingEmbeddings(), db=db)
+    assert await rag.process_text(
+        'BTC Construction is a water and sewer pipeline contractor. '
+        'The partner income plan rewards team referrals.',
+        'common', 'company.md')
+    hits = await rag.semantic_search('partner referral rewards team',
+                                     user_id='-999')
+    assert hits and hits[0].filename == 'company.md'
+    assert hits[0].distance <= 1.0
+    assert await rag.semantic_search('zzz unrelated qqq',
+                                     user_id='-999') == []
+    assert await rag.semantic_search('partner referral rewards',
+                                     user_id='-999',
+                                     max_distance=1e-9) == []
+
+
+def test_lexical_distance_stopwords_and_plurals():
+    assert FilesRAG._lexical_distance('What is BTC Construction?',
+                                      'BTC Construction company profile') < 0.5
+    assert FilesRAG._lexical_distance('the and for', 'anything at all') is None
+    assert FilesRAG._lexical_distance('zzzz qqqq', 'apple banana') is None
+
+
 async def test_remove_user(rag):
     await rag.process_text('some text here', 'u1', 'a.txt')
     assert await rag.user_files('u1') == ['a.txt']

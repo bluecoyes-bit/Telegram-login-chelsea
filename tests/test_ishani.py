@@ -2527,6 +2527,14 @@ def test_build_zimage_graph_from_installed_models():
     assert g2['nodes']['denoise']['height'] == 1152
     assert DashboardServer._build_zimage_graph(
         [{'key': 'x', 'type': 'vae', 'base': 'flux'}], 'p', '') is None
+    # Schema requires multiples of 16 (e.g. a 1080 request must be rounded).
+    g3 = DashboardServer._build_zimage_graph(
+        models, 'a red cube', 'blurry',
+        ['key', 'hash', 'name', 'type', 'base', 'format'], '', 1080, 1000)
+    assert g3['nodes']['denoise']['width'] % 16 == 0
+    assert g3['nodes']['denoise']['height'] % 16 == 0
+    assert DashboardServer._graph_output_size(g3, 1080, 1000) == (
+        g3['nodes']['denoise']['width'], g3['nodes']['denoise']['height'])
 
 
 def test_image_size_parsing_and_clamp():
@@ -3035,6 +3043,87 @@ async def test_campaign_uses_configured_persona_company_and_language(db):
     assert any('First trial class is free' in u for u in counters['users'])
     assert any('in Hindi' in s for s in counters['systems'])
     assert not any('clear English' in s for s in counters['systems'])
+
+
+async def test_campaign_filters_placeholders_and_grounds_every_phase_with_rag(db):
+    '''Placeholder company settings are never sent as facts; RAG excerpts
+    reach understand, research, text and visual prompts.'''
+    await PersonaStore(db).save_persona({'company': {
+        'name': '[BTC Construction]', 'role': 'Agent',
+        'notes': 'Coming soon',
+        'facts': ['Company description: [Company description]',
+                  'Real configured fact']}})
+    server, counters = await _campaign_stub_server(db)
+    async with TestClient(TestServer(server._app())) as http:
+        created = await (await http.post('/api/campaigns', json={
+            'prompt': 'Create a good morning post for btc india'})).json()
+        camp = await _campaign_poll(http, created['campaign']['id'])
+        assert camp['status'] == 'ready'
+        research = camp['phases']['research']['output']
+        assert research['rag_hits'] == 1
+        assert research['rag_excerpts'] == ['The studio opens at 6 AM daily.']
+    prompts = counters['users']
+    for placeholder in ('[BTC Construction]', 'Coming soon',
+                        'Company description', '[Company description]'):
+        assert all(placeholder not in u for u in prompts)
+    assert any('Real configured fact' in u for u in prompts)
+    assert sum('The studio opens at 6 AM daily.' in u for u in prompts) >= 4
+
+
+async def test_campaign_text_without_facts_warns_model(db):
+    server, _counters = await _campaign_stub_server(db)
+
+    async def no_rag(_queries):
+        return []
+
+    async def no_web(_query):
+        return []
+
+    server._campaign_rag_facts = no_rag
+    server._campaign_web_facts = no_web
+    captured = []
+
+    async def fake_chat(system, user, max_tokens=1200):
+        captured.append((system, user))
+        if 'senior advertising strategist' in system:
+            return json.dumps({'objective': 'o', 'audience': 'a',
+                               'product': 'p', 'angle': 'x',
+                               'key_message': 'm'})
+        if 'separate verified' in system:
+            return json.dumps({'verified_facts': ['[Company description]'],
+                               'external_facts': [], 'notes': ''})
+        if 'copywriter' in system:
+            return json.dumps({'headline': 'H', 'copy': 'C',
+                               'benefits': ['B'], 'cta': 'A',
+                               'hashtags': '#x'})
+        return json.dumps({'image_prompt': 'p', 'aspect_ratio': '1024x1024'})
+
+    server._campaign_chat_text = fake_chat
+    doc = {'prompt': 'p', 'phases': {}}
+    understand = await server._campaign_phase('c1', 'understand', doc)
+    doc['phases']['understand'] = {'output': understand}
+    research = await server._campaign_phase('c1', 'research', doc)
+    assert research['verified_facts'] == []
+    doc['phases']['research'] = {'output': research}
+    await server._campaign_phase('c1', 'text', doc)
+    text_user = [u for s, u in captured if 'copywriter' in s][0]
+    assert 'do not invent any company features' in text_user
+
+
+async def test_apply_overrides_restores_feature_toggles(db):
+    from sirchatalot.dashboard import apply_overrides, save_overrides
+    cfg = make_config()
+    await save_overrides(db, {'features': {'files': True, 'web': True}})
+    await apply_overrides(cfg, db)
+    assert cfg.files is not None
+    assert cfg.files.embeddings.provider == 'local'
+    assert cfg.files.max_distance == 1.0
+    assert cfg.web is not None
+    assert cfg.memory is None
+    cfg2 = make_config(files={'embeddings': {'provider': 'local'}})
+    await save_overrides(db, {'features': {'files': False}})
+    await apply_overrides(cfg2, db)
+    assert cfg2.files is None
 
 
 def test_dashboard_campaign_ui_present():

@@ -510,7 +510,10 @@ class ChatManager:
         if RAG_TOOL_GROUPS & set(disabled):
             return messages
         try:
-            if not await self.db.list_files(str(scope)):
+            docs = await self.db.list_files(str(scope))
+            if not docs:
+                docs = await self.db.list_rag_documents(str(scope))
+            if not docs:
                 return messages
         except Exception:
             logger.debug('Group knowledge file check failed', exc_info=True)

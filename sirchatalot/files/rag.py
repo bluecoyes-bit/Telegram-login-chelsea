@@ -155,15 +155,53 @@ class FilesRAG:
 
     @staticmethod
     def _lexical_distance(query: str, document: str) -> float | None:
-        '''Token-overlap fallback for deployments without an embedding service.'''
-        tokens = {t for t in re.findall(r'\w+', query.lower()) if len(t) > 2}
-        if not tokens:
+        '''Token-overlap fallback for deployments without an embedding service.
+
+        Scores how much of the (stop-word filtered, lightly stemmed) query is
+        covered by the document, softened by the matched share of the chunk
+        so short exact phrases rank above long chunks that merely mention a
+        couple of query words. Designed for the same distance scale as
+        cosine search; None means no term overlap at all.
+        '''
+        query_terms = FilesRAG._lexical_terms(query)
+        if not query_terms:
             return None
-        body = {t for t in re.findall(r'\w+', document.lower()) if len(t) > 2}
-        overlap = tokens & body
+        body_terms = FilesRAG._lexical_terms(document)
+        if not body_terms:
+            return None
+        overlap = query_terms & body_terms
         if not overlap:
             return None
-        return 1.0 - len(overlap) / len(tokens | body)
+        query_cov = len(overlap) / len(query_terms)
+        body_cov = len(overlap) / len(body_terms)
+        score = math.sqrt(query_cov * (0.5 + 0.5 * body_cov))
+        return max(0.0, min(2.0, 1.0 - score))
+
+    _LEXICAL_STOPWORDS = frozenset({
+        'the', 'and', 'for', 'are', 'but', 'not', 'you', 'your', 'with',
+        'this', 'that', 'from', 'have', 'has', 'was', 'were', 'will',
+        'can', 'all', 'any', 'our', 'their', 'they', 'them', 'his', 'her',
+        'she', 'him', 'its', 'into', 'about', 'more', 'some', 'such',
+        'than', 'then', 'when', 'what', 'who', 'how', 'why', 'which',
+        'also', 'very', 'just', 'here', 'there', 'get', 'make', 'create',
+        'write', 'please', 'need', 'want', 'give', 'does', 'did', 'had',
+        'been', 'being', 'may', 'might', 'must', 'shall', 'should', 'would',
+        'could', 'over', 'under', 'between', 'through', 'after', 'before',
+    })
+
+    @staticmethod
+    def _lexical_terms(text: str) -> set[str]:
+        terms = set()
+        for token in re.findall(r'\w+', str(text or '').casefold()):
+            if len(token) <= 2 or token in FilesRAG._LEXICAL_STOPWORDS:
+                continue
+            if len(token) > 4 and token.endswith('ies'):
+                token = token[:-3] + 'y'
+            elif len(token) > 3 and token.endswith('s') \
+                    and not token.endswith('ss'):
+                token = token[:-1]
+            terms.add(token)
+        return terms
 
     async def read_file(self, user_id, filename: str, part: int = 1,
                         part_chars: int = 3000) -> tuple[str, int, int] | None:

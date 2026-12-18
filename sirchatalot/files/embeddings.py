@@ -2,6 +2,7 @@
 bundled MiniLM model — no API calls, model is downloaded on first use).'''
 
 import asyncio
+import time
 
 from openai import AsyncOpenAI
 
@@ -28,14 +29,39 @@ class EmbeddingsEngine:
 
 
 class LocalEmbeddings:
-    '''all-MiniLM-L6-v2 via ONNX runtime, bundled with ChromaDB.'''
+    '''all-MiniLM-L6-v2 via ONNX runtime, bundled with ChromaDB.
+
+    Import/load lazily so booting never fails when chromadb or the model
+    download is unavailable; RAG then falls back to lexical retrieval.
+    A failed load is backed off briefly instead of being retried on every
+    query.'''
+
+    LOAD_TIMEOUT = 60.0
+    FAILURE_COOLDOWN = 600.0
 
     def __init__(self):
-        from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
-        self._fn = ONNXMiniLM_L6_V2()
+        self._fn = None
+        self._failed_until = 0.0
+
+    def _engine(self):
+        if self._fn is None:
+            from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
+            self._fn = ONNXMiniLM_L6_V2()
+        return self._fn
 
     async def get_embeddings(self, texts: list[str]) -> list[list[float]]:
-        vectors = await asyncio.to_thread(self._fn, texts)
+        if time.monotonic() < self._failed_until:
+            raise RuntimeError('local embeddings are temporarily unavailable')
+
+        def _run():
+            return self._engine()(texts)
+
+        try:
+            vectors = await asyncio.wait_for(
+                asyncio.to_thread(_run), timeout=self.LOAD_TIMEOUT)
+        except Exception:
+            self._failed_until = time.monotonic() + self.FAILURE_COOLDOWN
+            raise
         return [list(map(float, v)) for v in vectors]
 
     async def get_embedding(self, text: str) -> list[float]:
