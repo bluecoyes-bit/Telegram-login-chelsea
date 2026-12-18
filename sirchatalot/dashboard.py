@@ -1153,6 +1153,9 @@ class DashboardServer:
         'image': 'Image Generation',
         'compile': 'Final Compilation',
     }
+    # Campaign images are always generated square (1:1), regardless of the
+    # aspect ratio the model suggests or older campaigns stored.
+    CAMPAIGN_IMAGE_SIZE = '1024x1024'
 
     def _invokeai_session(self):
         if self._invokeai_client is None or self._invokeai_client.closed:
@@ -3179,12 +3182,12 @@ class DashboardServer:
                 'Return JSON keys: image_prompt (one detailed prompt: main '
                 'visual subject, storytelling/composition, background and '
                 'environment, lighting and colour palette, camera '
-                'perspective and framing, clean uncluttered background area, '
-                'visual style — make it concrete, human and specific; the '
-                'image must contain no text or logo), negative_prompt '
-                '(comma-separated things to avoid), aspect_ratio (one of '
-                '"1024x1024", "768x1024", "720x1280", "1024x768", '
-                '"1280x720"), style_notes (short string).',
+                'perspective and framing arranged for a square 1:1 frame, '
+                'clean uncluttered background area, visual style — make it '
+                'concrete, human and specific; the image must contain no '
+                'text or logo), negative_prompt (comma-separated things to '
+                'avoid), style_notes (short string). Do not return '
+                'aspect_ratio; campaign images are always square.',
                 max_tokens=2000)
             return {
                 'image_prompt': self._campaign_str(data.get('image_prompt')),
@@ -3192,7 +3195,7 @@ class DashboardServer:
                     'blurry, deformed, watermark, text, letters, logo, '
                     'abstract diagram, glowing hologram, pyramid, chart, '
                     'UI overlay, gibberish',
-                'aspect_ratio': self._campaign_str(data.get('aspect_ratio')) or '1024x1024',
+                'aspect_ratio': self.CAMPAIGN_IMAGE_SIZE,
                 'style_notes': self._campaign_str(data.get('style_notes')),
             }
 
@@ -3204,7 +3207,7 @@ class DashboardServer:
                     'No image prompt available — re-run Visual Prompt '
                     'Engineering first.')
             width, height = self._image_size(
-                {'size': visual.get('aspect_ratio') or '1024x1024'})
+                {'size': self.CAMPAIGN_IMAGE_SIZE})
             persist_key = f'campaign:{cid}:{secrets.token_hex(4)}'
             view = await self._campaign_generate_image(
                 img_prompt, visual.get('negative_prompt') or '',
@@ -3538,8 +3541,7 @@ class DashboardServer:
             visual['image_prompt'] = str(body['image_prompt']).strip()
         if 'negative_prompt' in body:
             visual['negative_prompt'] = self._campaign_str(body.get('negative_prompt'))
-        if str(body.get('aspect_ratio') or '').strip():
-            visual['aspect_ratio'] = str(body['aspect_ratio']).strip()
+        visual['aspect_ratio'] = self.CAMPAIGN_IMAGE_SIZE
         if not visual.get('image_prompt'):
             return self._fail(
                 'No image prompt yet — run Visual Prompt Engineering first.')

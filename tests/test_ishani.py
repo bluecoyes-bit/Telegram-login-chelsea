@@ -2876,7 +2876,7 @@ async def _campaign_stub_server(db, *, fail_text_once=False):
         raise AssertionError('web search must not run when RAG has facts')
 
     async def fake_image(prompt, negative, width, height, persist_key):
-        assert (width, height) == (768, 1024)
+        assert (width, height) == (1024, 1024)
         views = await server._persist_generated(
             'http://invokeai.local', persist_key, prompt, negative,
             ['camp-img.png'], width, height)
@@ -2931,7 +2931,11 @@ async def test_campaign_pipeline_end_to_end_and_approval(db):
         assert final['headline'] == 'Your Calmest Morning Yet ✨'
         assert final['cta'] == 'Book your free trial today ✨'
         assert final['copy'].startswith('✨ ')
-        assert final['width'] == 768 and final['height'] == 1024
+        assert final['width'] == 1024 and final['height'] == 1024
+        # Campaign images are always square even if the model suggests
+        # another aspect ratio (fake visual returns 768x1024 above).
+        assert camp['phases']['visual']['output']['aspect_ratio'] == \
+            '1024x1024'
         assert final['links'] == [
             {'label': 'Join group', 'url': 'https://t.me/yogabatch'},
             {'label': 'Website', 'url': 'https://yoga.example.com'}]
