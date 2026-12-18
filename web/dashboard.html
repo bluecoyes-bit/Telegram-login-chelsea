@@ -1096,7 +1096,7 @@ const state={
   bc:{tab:'groups',groups:new Set(),users:new Set(),allUsers:false,media:null,aiToken:'',schedule:false,time:'09:00',date:'',busy:false,lastAttempt:null,lastFailed:[]},
   aiPlan:null,schGroups:new Set(),promptDraft:'',
   imgGenerating:false,imgJobId:null,imgPollTimer:null,imgPollFails:0,imgRetryMode:'',imgJobStarted:0,imgLastPrompt:'',invStatusTimer:null,settingsLiveTimer:null,
-  campTab:'create',camp:{id:null,data:null,refFile:null,logoFile:null,companyLogo:'',pollTimer:null,pollFails:0,busy:false},campOpen:{},campList:[],campPreviewKey:'',
+  campTab:'create',camp:{id:null,data:null,refFile:null,logoFile:null,companyLogo:'',logoSavePick:false,pollTimer:null,pollFails:0,busy:false},campOpen:{},campList:[],campPreviewKey:'',
   pwMediaFile:null,pwSaved:null,pwCleared:false,pwPreviewUrl:null,gwMediaFile:null,gwSaved:null,gwCleared:false,
   qrList:[],qrFilter:'all',qrEditing:null
 };
@@ -2191,7 +2191,7 @@ async function renderCampaigns(){
       <div class="field" style="margin-bottom:4px"><label>Reference &amp; logo (optional)</label></div>
       <div class="camp-upload-row">${campUploadChip('ref',state.camp.refFile)}${campUploadChip('logo',state.camp.logoFile)}</div>
       <div class="camp-upload-row" style="margin-top:6px;align-items:center">
-        <button class="btn sm ghost" data-act="camp-logo-save" title="Save the selected file as the default company logo for future campaigns" ${state.camp.logoFile?'':'disabled'}>${icon('i-check')}Save company logo</button>
+        <button class="btn sm ghost" data-act="camp-logo-save" title="Save the selected logo (or this campaign's logo) as the default company logo for future campaigns">${icon('i-check')}Save company logo</button>
         ${state.camp.companyLogo?`<span class="camp-upload-chip"><img src="${esc(state.camp.companyLogo)}" alt="Saved logo" style="height:18px;width:auto;border-radius:4px">Saved company logo</span>`:''}
       </div>
       <input type="file" id="campRefFile" accept="image/*" style="display:none">
@@ -2210,18 +2210,38 @@ async function renderCampaigns(){
   </div>`;
   const ref=$('#campRefFile'),logo=$('#campLogoFile');
   if(ref)ref.addEventListener('change',()=>{state.camp.refFile=ref.files?.[0]||null;renderCampaigns();});
-  if(logo)logo.addEventListener('change',()=>{state.camp.logoFile=logo.files?.[0]||null;renderCampaigns();});
+  if(logo){
+    logo.addEventListener('change',()=>{
+      state.camp.logoFile=logo.files?.[0]||null;
+      if(state.camp.logoSavePick){state.camp.logoSavePick=false;if(state.camp.logoFile)return saveCompanyLogo();}
+      renderCampaigns();
+    });
+    logo.addEventListener('cancel',()=>{state.camp.logoSavePick=false;});
+  }
   attachCampPreviewHandlers();
   $$('#campPhases details.camp-phase-out').forEach(d=>d.addEventListener('toggle',()=>{state.campOpen[d.dataset.phase]=d.open;}));
   await loadCurrentCamp().catch(()=>{});
 }
 async function saveCompanyLogo(){
-  if(!state.camp.logoFile)return toast('Choose a company logo file first',true);
   try{
-    const d=await post('/api/company-logo',{filename:state.camp.logoFile.name,content_type:state.camp.logoFile.type,data:await fileData(state.camp.logoFile)});
-    state.camp.companyLogo=d.logo_url||'';
-    toast('Company logo saved — reused in future campaigns');
-    return renderCampaigns();
+    if(state.camp.logoFile){
+      const d=await post('/api/company-logo',{filename:state.camp.logoFile.name,content_type:state.camp.logoFile.type,data:await fileData(state.camp.logoFile)});
+      state.camp.companyLogo=d.logo_url||'';
+      toast('Company logo saved — reused in future campaigns');
+      return renderCampaigns();
+    }
+    const campLogoUrl=(state.camp.data&&state.camp.data.logo_url)||'';
+    if(campLogoUrl){
+      const res=await fetch(campLogoUrl);
+      if(!res.ok)throw new Error('Could not read this campaign logo');
+      const blob=await res.blob();
+      const d=await post('/api/company-logo',{filename:'logo.png',content_type:blob.type||'image/png',data:await fileData(blob)});
+      state.camp.companyLogo=d.logo_url||'';
+      toast('Company logo saved — reused in future campaigns');
+      return renderCampaigns();
+    }
+    state.camp.logoSavePick=true;
+    document.querySelector('#campLogoFile')?.click();
   }catch(e){toast(e.message,true);}
 }
 async function generateCampaign(){

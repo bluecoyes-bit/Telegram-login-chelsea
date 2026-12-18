@@ -3276,12 +3276,14 @@ def test_dashboard_campaign_ui_present():
                    'Understanding Request', 'Final Compilation',
                    'id="campLinks"', 'id="campLinksEdit"', 'campLinksText',
                    'data-act="camp-logo-save"', 'saveCompanyLogo',
-                   'id="campLogoFile"', '🔗'):
+                   'logoSavePick', 'id="campLogoFile"', '🔗'):
         assert marker in html, marker
     assert 'Hashtags' not in html
     assert 'campHashtags' not in html
     assert '.camp-logo-overlay' in html
     assert 'background:rgba(255,255,255,.82)' not in html
+    # Save company logo must always be clickable (never disabled-rendered).
+    assert "logoFile?'':'disabled'" not in html
 
 
 async def test_dashboard_model_test_connection(api, db):
