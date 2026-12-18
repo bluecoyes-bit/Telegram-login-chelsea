@@ -13,7 +13,9 @@ to a trusted network / private service; `/health` stays public by design.
 import base64
 import binascii
 import asyncio
+import hashlib
 import json
+from collections import OrderedDict
 from io import BytesIO
 import mimetypes
 import os
@@ -257,6 +259,11 @@ class DashboardServer:
         self._invokeai_disc_cache: dict = {}
         self._invokeai_client = None
         self._invokeai_jobs: dict = {}
+        # Bounded LRU cache for campaign/generated images (raw + resized
+        # thumbnails) so the saved-campaigns grid doesn't re-fetch from
+        # InvokeAI or re-decode base64 uploads on every page load.
+        self._image_cache: OrderedDict = OrderedDict()
+        self._image_cache_bytes = 0
         # Campaign Studio background pipelines (one task per campaign).
         self._campaign_tasks: set = set()
         self._campaign_running: set = set()
@@ -2222,39 +2229,142 @@ class DashboardServer:
                 return data, ctype
         raise RuntimeError('InvokeAI image fetch returned unexpected JSON')
 
+    _IMAGE_CACHE_MAX_BYTES = 64 * 1024 * 1024
+    _IMAGE_CACHE_MAX_ITEMS = 240
+
+    def _image_cache_get(self, key):
+        item = self._image_cache.get(key)
+        if item is not None:
+            self._image_cache.move_to_end(key)
+        return item
+
+    def _image_cache_put(self, key, item):
+        size = len(item.get('data') or b'')
+        old = self._image_cache.pop(key, None)
+        if old is not None:
+            self._image_cache_bytes -= len(old.get('data') or b'')
+        if size > self._IMAGE_CACHE_MAX_BYTES:
+            return
+        self._image_cache[key] = item
+        self._image_cache_bytes += size
+        while (len(self._image_cache) > self._IMAGE_CACHE_MAX_ITEMS
+               or self._image_cache_bytes > self._IMAGE_CACHE_MAX_BYTES):
+            _key, dropped = self._image_cache.popitem(last=False)
+            self._image_cache_bytes -= len(dropped.get('data') or b'')
+
+    def _image_cache_drop_prefix(self, prefix: str):
+        for key in [k for k in self._image_cache
+                    if str(k).startswith(prefix)]:
+            dropped = self._image_cache.pop(key, None)
+            if dropped is not None:
+                self._image_cache_bytes -= len(dropped.get('data') or b'')
+
+    @staticmethod
+    def _image_width(request) -> int:
+        raw = str(request.query.get('w') or '').strip()
+        if not raw:
+            return 0
+        try:
+            width = int(float(raw))
+        except ValueError:
+            return 0
+        return max(32, min(width, 4096))
+
+    @staticmethod
+    def _image_resize(data: bytes, content_type: str, width: int):
+        '''Downscale to at most `width` px (WebP) for fast grid thumbnails.
+        Falls back to the original bytes when resizing isn't possible.'''
+        if width <= 0 or not data:
+            return data, content_type
+        try:
+            from PIL import Image
+            with Image.open(BytesIO(data)) as img:
+                if img.width <= width:
+                    return data, content_type
+                has_alpha = img.mode in ('RGBA', 'LA', 'PA') or (
+                    img.mode == 'P' and 'transparency' in img.info)
+                img = img.convert('RGBA' if has_alpha else 'RGB')
+                height = max(1, round(img.height * width / img.width))
+                img = img.resize((width, height), Image.LANCZOS)
+                out = BytesIO()
+                img.save(out, format='WEBP', quality=80, method=4)
+                return out.getvalue(), 'image/webp'
+        except Exception:
+            logger.debug('Image resize failed; serving original',
+                         exc_info=True)
+            return data, content_type
+
+    @staticmethod
+    def _image_http_response(request, data: bytes, content_type: str,
+                             etag_source: str):
+        digest = hashlib.sha1()
+        digest.update(etag_source.encode('utf-8', 'replace'))
+        digest.update(b'|')
+        digest.update(data)
+        etag = '"' + digest.hexdigest()[:24] + '"'
+        headers = {'Cache-Control': 'private, no-cache', 'ETag': etag}
+        inm = request.headers.get('If-None-Match') or ''
+        if etag in inm:
+            return web.Response(status=304, headers=headers)
+        return web.Response(body=data, content_type=content_type,
+                            headers=headers)
+
     async def _generated_record(self, rid):
         return await self.db.collection(self.GENERATED_IMAGES).find_one(
             {'_id': str(rid)})
 
-    async def images_file(self, request):
-        doc = await self._generated_record(request.match_info['rid'])
+    async def _generated_image_bytes(self, rid: str):
+        '''Return (bytes, content_type) for a generated image, cached in
+        memory so repeated grid loads don't round-trip to InvokeAI.'''
+        cache_key = f'gen:{rid}'
+        cached = self._image_cache_get(cache_key)
+        if cached is not None:
+            return cached['data'], cached['ctype']
+        doc = await self._generated_record(rid)
         if not doc:
-            return self._fail('Image not found', 404)
+            return None
         base = doc.get('base_url') or ''
         disc = await self._invokeai_discover(base) if base else None
         if not disc:
             base, disc, _c = await self._invokeai_resolve()
-        try:
-            data, ctype = await self._invokeai_fetch_bytes(
-                base, disc, doc.get('image_name') or '')
-        except Exception as exc:
-            return self._fail(str(exc), 502)
-        return web.Response(body=data, content_type=ctype)
+        data, ctype = await self._invokeai_fetch_bytes(
+            base, disc, doc.get('image_name') or '')
+        self._image_cache_put(
+            cache_key, {'data': data, 'ctype': ctype})
+        return data, ctype
+
+    async def images_file(self, request):
+        rid = str(request.match_info['rid'])
+        width = self._image_width(request)
+        cache_key = f'gen:{rid}:w{width}'
+        cached = self._image_cache_get(cache_key)
+        if cached is not None:
+            data, ctype = cached['data'], cached['ctype']
+        else:
+            try:
+                fetched = await self._generated_image_bytes(rid)
+            except Exception as exc:
+                return self._fail(str(exc), 502)
+            if fetched is None:
+                return self._fail('Image not found', 404)
+            data, ctype = await asyncio.to_thread(
+                self._image_resize, fetched[0], fetched[1], width)
+            self._image_cache_put(
+                cache_key, {'data': data, 'ctype': ctype})
+        return self._image_http_response(request, data, ctype, cache_key)
 
     async def images_stage(self, request):
-        doc = await self._generated_record(request.match_info['rid'])
-        if not doc:
-            return self._fail('Image not found', 404)
-        base = doc.get('base_url') or ''
-        disc = await self._invokeai_discover(base) if base else None
-        if not disc:
-            base, disc, _c = await self._invokeai_resolve()
+        rid = str(request.match_info['rid'])
         try:
-            data, ctype = await self._invokeai_fetch_bytes(
-                base, disc, doc.get('image_name') or '')
+            fetched = await self._generated_image_bytes(rid)
         except Exception as exc:
             return self._fail(str(exc), 502)
-        filename = str(doc.get('image_name') or 'generated-image').rsplit('/', 1)[-1]
+        if fetched is None:
+            return self._fail('Image not found', 404)
+        doc = await self._generated_record(rid)
+        data, ctype = fetched
+        filename = str((doc or {}).get('image_name') or 'generated-image') \
+            .rsplit('/', 1)[-1]
         kind = 'photo' if ctype.startswith('image/') else 'document'
         now = time.monotonic()
         for key, item in list(self._broadcast_media.items()):
@@ -2351,11 +2461,20 @@ class DashboardServer:
             return f'/api/images/file/{quote(str(final["image_id"]), safe="")}'
         return ''
 
+    @staticmethod
+    def _campaign_clean_final(final: dict) -> dict:
+        '''Drop embedded base64 image payloads from API views — images are
+        served through their own cacheable byte endpoints instead, otherwise
+        the saved-campaigns list becomes megabytes of base64 per campaign.'''
+        cleaned = dict(final or {})
+        cleaned.pop('image_data', None)
+        cleaned.pop('hashtags', None)
+        return cleaned
+
     def _campaign_view(self, doc: dict, full: bool = True) -> dict:
         if not doc:
             return {}
-        final = dict(doc.get('final') or {})
-        final.pop('hashtags', None)
+        final = self._campaign_clean_final(doc.get('final') or {})
         links = self._campaign_parse_links(
             final.get('links') if 'links' in final else doc.get('links'))
         final['links'] = links
@@ -2390,8 +2509,7 @@ class DashboardServer:
                 entry['output'] = ph.get('output')
             view['phases'][name] = entry
         if view['approved_snapshot']:
-            snap = dict(view['approved_snapshot'])
-            snap.pop('hashtags', None)
+            snap = self._campaign_clean_final(view['approved_snapshot'])
             snap['links'] = self._campaign_parse_links(
                 snap.get('links') if 'links' in snap else links)
             snap['image_url'] = snap.get('image_url') or \
@@ -2587,6 +2705,13 @@ class DashboardServer:
         return links
 
     _CAMPAIGN_URL_RE = re.compile(r'(?:https?://|www\.)\S+', re.IGNORECASE)
+    _CAMPAIGN_EMOJI_RE = re.compile(
+        '[\U0001F000-\U0001FAFF\u2190-\u21FF\u2300-\u23FF'
+        '\u2600-\u27BF\u2B00-\u2BFF]')
+
+    @classmethod
+    def _campaign_has_emoji(cls, text) -> bool:
+        return bool(cls._CAMPAIGN_EMOJI_RE.search(str(text or '')))
 
     @staticmethod
     def _campaign_strip_urls(value) -> str:
@@ -3001,14 +3126,22 @@ class DashboardServer:
                 '(list of 3–5 short benefit lines), cta (one clear call to '
                 'action, may include an emoji). Do not return hashtags.',
                 max_tokens=2000)
-            return {
-                'headline': self._campaign_strip_urls(data.get('headline')),
-                'copy': self._campaign_strip_urls(data.get('copy')),
-                'benefits': [self._campaign_strip_urls(b) for b in
-                             self._campaign_str_list(data.get('benefits'))
-                             if self._campaign_strip_urls(b)],
-                'cta': self._campaign_strip_urls(data.get('cta')),
-            }
+            headline = self._campaign_strip_urls(data.get('headline'))
+            copy = self._campaign_strip_urls(data.get('copy'))
+            cta = self._campaign_strip_urls(data.get('cta'))
+            benefits = []
+            for item in self._campaign_str_list(data.get('benefits')):
+                item = self._campaign_strip_urls(item)
+                if item:
+                    benefits.append(item)
+            if headline and not self._campaign_has_emoji(headline):
+                headline += ' ✨'
+            if copy and not self._campaign_has_emoji(copy):
+                copy = '✨ ' + copy
+            if cta and not self._campaign_has_emoji(cta):
+                cta += ' ✨'
+            return {'headline': headline, 'copy': copy,
+                    'benefits': benefits, 'cta': cta}
 
         if phase == 'visual':
             brief = (phases.get('understand') or {}).get('output') or {}
@@ -3453,6 +3586,7 @@ class DashboardServer:
             {'_id': cid},
             {'$set': {'final': final, 'phases': phases,
                       'status': 'ready', 'updated_at': now}})
+        self._image_cache_drop_prefix(f'camp:{cid}:')
         fresh = await self._campaign_doc(cid)
         return self._ok(campaign=self._campaign_view(fresh or doc))
 
@@ -3480,6 +3614,7 @@ class DashboardServer:
         result = await self._campaigns_coll().delete_one({'_id': str(cid)})
         if not result.deleted_count:
             return self._fail('Campaign not found', 404)
+        self._image_cache_drop_prefix(f'camp:{cid}:')
         return self._ok(deleted=True)
 
     async def _campaign_serve_bytes(self, request, field, type_field):
@@ -3603,16 +3738,27 @@ class DashboardServer:
         return self._ok(**self._stage_broadcast_data(data, filename, ctype))
 
     async def campaigns_image_bytes(self, request):
-        doc = await self._campaign_doc(request.match_info['cid'])
-        final = (doc or {}).get('final') or {}
-        if not doc or not final.get('image_data'):
-            return self._fail('Image not found', 404)
-        try:
-            raw = base64.b64decode(final['image_data'])
-        except Exception:
-            return self._fail('Image not found', 404)
-        return web.Response(
-            body=raw, content_type=final.get('image_type') or 'image/png')
+        cid = str(request.match_info['cid'])
+        width = self._image_width(request)
+        cache_key = f'camp:{cid}:w{width}'
+        cached = self._image_cache_get(cache_key)
+        if cached is not None:
+            data, ctype = cached['data'], cached['ctype']
+        else:
+            doc = await self._campaign_doc(cid)
+            final = (doc or {}).get('final') or {}
+            if not doc or not final.get('image_data'):
+                return self._fail('Image not found', 404)
+            try:
+                raw = base64.b64decode(final['image_data'])
+            except Exception:
+                return self._fail('Image not found', 404)
+            raw_type = final.get('image_type') or 'image/png'
+            data, ctype = await asyncio.to_thread(
+                self._image_resize, raw, raw_type, width)
+            self._image_cache_put(
+                cache_key, {'data': data, 'ctype': ctype})
+        return self._image_http_response(request, data, ctype, cache_key)
 
     # ---- welcome messages (private + per-group) ----
 

@@ -2928,8 +2928,9 @@ async def test_campaign_pipeline_end_to_end_and_approval(db):
         assert camp['phases']['research']['output']['verified_facts'] == \
             ['Opens at 6 AM daily']
         final = camp['final']
-        assert final['headline'] == 'Your Calmest Morning Yet'
-        assert final['cta'] == 'Book your free trial today'
+        assert final['headline'] == 'Your Calmest Morning Yet ✨'
+        assert final['cta'] == 'Book your free trial today ✨'
+        assert final['copy'].startswith('✨ ')
         assert final['width'] == 768 and final['height'] == 1024
         assert final['links'] == [
             {'label': 'Join group', 'url': 'https://t.me/yogabatch'},
