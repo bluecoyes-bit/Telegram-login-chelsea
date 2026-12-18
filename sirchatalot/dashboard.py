@@ -2587,6 +2587,18 @@ class DashboardServer:
         return links
 
     @staticmethod
+    def _campaign_language_phrase(persona_language: str) -> str:
+        '''Campaign copy defaults to simple everyday English. A specific
+        configured language (e.g. "Hindi") is respected; vague multi-option
+        persona placeholders are treated as unset.'''
+        lang = str(persona_language or '').strip()
+        low = lang.casefold()
+        if (not lang or ',' in lang or ' or ' in low or 'regional' in low
+                or 'same language' in low or len(lang) > 40):
+            return 'simple, everyday English (short sentences, easy words)'
+        return lang
+
+    @staticmethod
     def _campaign_links_block(links: list) -> str:
         if not links:
             return ''
@@ -2815,8 +2827,9 @@ class DashboardServer:
                       f'({doc.get("reference_name") or "reference"}); match its '
                       'style/subject where relevant.\n')
         if doc.get('logo_data'):
-            extra += ('\nA company logo was provided; keep clean negative '
-                      'space for the logo (top corner) in the visual.\n')
+            extra += ('\nA real company logo image will be added separately '
+                      'after generation; keep a clean, uncluttered top corner '
+                      'and do not draw any logo or text in the image.\n')
         company_lines, persona_language, _bot_name = \
             await self._campaign_persona_context()
         company_block = ''
@@ -2950,21 +2963,20 @@ class DashboardServer:
                 facts_block += ('\n\nExternal (unverified, general context '
                                 'only):\n' +
                                 '\n'.join(f'- {f}' for f in external))
-            lang_phrase = persona_language or \
-                'simple, everyday English (short sentences, easy words)'
+            lang_phrase = self._campaign_language_phrase(persona_language)
             data = await self._campaign_llm_json(
                 'You are a professional advertising copywriter. Write '
                 f'polished promotional copy in {lang_phrase}. Company facts '
                 'must come only from the authoritative details and verified '
                 'facts given; never invent features, pricing, offers or '
                 'statistics, and never switch the company into an unrelated '
-                'industry. Write for a general audience: short sentences, '
-                'everyday words, no jargon and no corporate buzzwords. Make '
-                'the motive obvious in the first line — what this is, who it '
-                'is for and what the reader gets. Add 3–6 relevant emojis '
-                'naturally to the headline, copy or CTA. Never write hashtags '
-                'and never write URLs; the exact links are appended '
-                'automatically.',
+                'industry. Write for a general audience: short sentences '
+                '(under 18 words each), everyday words a 12-year-old can '
+                'read, no jargon and no corporate buzzwords. Make the motive '
+                'obvious in the first line — what this is, who it is for and '
+                'what the reader gets. Add 3–6 relevant emojis naturally to '
+                'the headline, copy or CTA. Never write hashtags and never '
+                'write URLs; the exact links are appended automatically.',
                 f'User request: {prompt}{extra}\nBrief: {json.dumps(brief)}\n\n'
                 f'{facts_block}{links_block}\n\nReturn JSON keys: headline '
                 '(short, punchy, may include one emoji), copy (2–4 short '
@@ -3001,12 +3013,13 @@ class DashboardServer:
                 'activity, time of day, weather, expressions, gestures and a '
                 'clear focal point. The scene must explain the post without '
                 'any words. Avoid glowing holograms, pyramids, charts, UI '
-                'overlays, floating icons and gibberish text. Keep the image '
-                'free of readable text, letters and logos rendered by the '
-                'model; leave clean negative space where typography or a logo '
-                'can be added later. The scene must reflect the company\'s '
-                'actual business from the company details and knowledge base, '
-                'never an unrelated industry.',
+                'overlays, floating icons, screens full of writing, signs and '
+                'gibberish text. The image must contain no text, letters, '
+                'numbers, logos or brand marks at all; never describe '
+                'typography, logos, posters or written labels. Leave a clean, '
+                'uncluttered background area instead. The scene must reflect '
+                'the company\'s actual business from the company details and '
+                'knowledge base, never an unrelated industry.',
                 f'Campaign request: {prompt}{extra}{knowledge}\nBrief: {json.dumps(brief)}\n'
                 f'Promotional headline: {text_out.get("headline") or ""}\n'
                 f'Main copy (for message context only, do not transcribe): '
@@ -3014,9 +3027,9 @@ class DashboardServer:
                 'Return JSON keys: image_prompt (one detailed prompt: main '
                 'visual subject, storytelling/composition, background and '
                 'environment, lighting and colour palette, camera '
-                'perspective and framing, negative space for typography, '
-                'brand feel and logo placement area, visual style — make it '
-                'concrete, human and specific), negative_prompt '
+                'perspective and framing, clean uncluttered background area, '
+                'visual style — make it concrete, human and specific; the '
+                'image must contain no text or logo), negative_prompt '
                 '(comma-separated things to avoid), aspect_ratio (one of '
                 '"1024x1024", "768x1024", "720x1280", "1024x768", '
                 '"1280x720"), style_notes (short string).',
@@ -3155,6 +3168,50 @@ class DashboardServer:
         return {'filename': filename, 'content_type': content_type,
                 'data': base64.b64encode(raw).decode()}
 
+    @staticmethod
+    def _company_logo_url(stamp=None) -> str:
+        return f'/api/company-logo/bytes?v={stamp or int(time.time() * 1000)}'
+
+    async def company_logo_info(self, request):
+        data = (await self.db.get_meta('campaign_logo_data') or '').strip()
+        if not data:
+            return self._ok(saved=False, filename='', logo_url='')
+        stamp = await self.db.get_meta('campaign_logo_updated') or ''
+        return self._ok(
+            saved=True,
+            filename=await self.db.get_meta('campaign_logo_name') or 'logo.png',
+            content_type=await self.db.get_meta('campaign_logo_type') or '',
+            logo_url=self._company_logo_url(stamp))
+
+    async def company_logo_save(self, request):
+        body = await self._json(request)
+        try:
+            upload = self._campaign_decode_upload(body, 'Company logo')
+        except RuntimeError as exc:
+            return self._fail(str(exc))
+        if not upload:
+            return self._fail('Choose a company logo file first')
+        stamp = str(int(time.time() * 1000))
+        await self.db.set_meta('campaign_logo_data', upload['data'])
+        await self.db.set_meta('campaign_logo_name', upload['filename'] or 'logo.png')
+        await self.db.set_meta('campaign_logo_type', upload['content_type'])
+        await self.db.set_meta('campaign_logo_updated', stamp)
+        return self._ok(saved=True, filename=upload['filename'] or 'logo.png',
+                       content_type=upload['content_type'],
+                       logo_url=self._company_logo_url(stamp))
+
+    async def company_logo_bytes(self, request):
+        data = (await self.db.get_meta('campaign_logo_data') or '').strip()
+        if not data:
+            return self._fail('No company logo saved', 404)
+        try:
+            raw = base64.b64decode(data)
+        except Exception:
+            return self._fail('No company logo saved', 404)
+        ctype = await self.db.get_meta('campaign_logo_type') or 'image/png'
+        return web.Response(body=raw, content_type=ctype,
+                            headers={'Cache-Control': 'no-store'})
+
     async def campaigns_create(self, request):
         body = await self._json(request)
         prompt = str(body.get('prompt') or '').strip()
@@ -3171,9 +3228,12 @@ class DashboardServer:
         if logo is None:
             meta_logo = (await self.db.get_meta('campaign_logo_data') or '').strip()
             if meta_logo:
+                meta_name = await self.db.get_meta('campaign_logo_name') or 'logo.png'
+                meta_type = await self.db.get_meta('campaign_logo_type') or ''
                 try:
                     logo = self._campaign_decode_upload(
-                        {'filename': 'logo.png', 'data': meta_logo}, 'Logo')
+                        {'filename': meta_name, 'content_type': meta_type,
+                         'data': meta_logo}, 'Logo')
                 except RuntimeError:
                     logo = None
         now = datetime.now(timezone.utc)
@@ -3422,6 +3482,47 @@ class DashboardServer:
         return await self._campaign_serve_bytes(
             request, 'logo_data', 'logo_type')
 
+    @staticmethod
+    def _campaign_composite_logo(data, ctype, logo_b64, logo_type=''):
+        '''Overlay the campaign's company logo at the top-left of the image
+        sent to Telegram, matching the dashboard preview. Falls back to the
+        original image if anything fails.'''
+        if not data or not logo_b64:
+            return data, ctype
+        try:
+            from PIL import Image, ImageDraw
+            img = Image.open(BytesIO(data)).convert('RGBA')
+            logo = Image.open(BytesIO(base64.b64decode(logo_b64))).convert('RGBA')
+            if logo.width <= 0 or logo.height <= 0:
+                return data, ctype
+            w, h = img.size
+            target_h = max(18, int(min(h * 0.12, w * 0.18)))
+            scale = target_h / float(logo.height)
+            resample = getattr(Image, 'Resampling', Image).LANCZOS
+            logo = logo.resize(
+                (max(1, int(logo.width * scale)), target_h), resample)
+            pad_x = max(4, int(target_h * 0.16))
+            pad_y = max(3, int(target_h * 0.12))
+            card = Image.new('RGBA', (logo.width + 2 * pad_x,
+                                      logo.height + 2 * pad_y), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(card)
+            radius = max(4, int(target_h * 0.18))
+            draw.rounded_rectangle(
+                (0, 0, card.width - 1, card.height - 1), radius=radius,
+                fill=(255, 255, 255, 220))
+            card.alpha_composite(logo, (pad_x, pad_y))
+            margin = max(8, int(min(w, h) * 0.025))
+            img.alpha_composite(card, (margin, margin))
+            out = BytesIO()
+            if str(ctype or '').lower() in ('image/jpeg', 'image/jpg',
+                                            'image/webp'):
+                img.convert('RGB').save(out, format='JPEG', quality=92)
+                return out.getvalue(), 'image/jpeg'
+            img.save(out, format='PNG')
+            return out.getvalue(), 'image/png'
+        except Exception:
+            return data, ctype
+
     def _stage_broadcast_data(self, data, filename, ctype) -> dict:
         '''Stage bytes for the broadcast composer (same in-memory token
         flow as images_stage: the sender picks the token up by name).'''
@@ -3477,6 +3578,9 @@ class DashboardServer:
                     'This campaign has no image to broadcast yet', 404)
         except Exception as exc:
             return self._fail(str(exc), 502)
+        if doc and doc.get('logo_data'):
+            data, ctype = self._campaign_composite_logo(
+                data, ctype, doc.get('logo_data'), doc.get('logo_type') or '')
         return self._ok(**self._stage_broadcast_data(data, filename, ctype))
 
     async def campaigns_image_bytes(self, request):
@@ -6568,6 +6672,9 @@ class DashboardServer:
             ('GET', '/api/images/file/{rid}', self.images_file),
             ('POST', '/api/images/{rid}/stage', self.images_stage),
             ('DELETE', '/api/images/{rid}', self.images_delete),
+            ('GET', '/api/company-logo', self.company_logo_info),
+            ('POST', '/api/company-logo', self.company_logo_save),
+            ('GET', '/api/company-logo/bytes', self.company_logo_bytes),
             ('POST', '/api/campaigns', self.campaigns_create),
             ('GET', '/api/campaigns', self.campaigns_list),
             ('GET', '/api/campaigns/{cid}', self.campaigns_get),

@@ -3007,6 +3007,37 @@ async def test_campaign_pipeline_end_to_end_and_approval(db):
         assert any(c['id'] == cid for c in listing['campaigns'])
 
 
+async def test_company_logo_save_and_reuse_in_campaigns(db):
+    server, counters = await _campaign_stub_server(db)
+    tiny_png = ('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8'
+                'Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=')
+    async with TestClient(TestServer(server._app())) as http:
+        info = await (await http.get('/api/company-logo')).json()
+        assert info['saved'] is False
+        saved = await (await http.post('/api/company-logo', json={
+            'filename': 'logo.png', 'content_type': 'image/png',
+            'data': tiny_png})).json()
+        assert saved['saved'] is True
+        assert saved['filename'] == 'logo.png'
+        assert saved['logo_url'].startswith('/api/company-logo/bytes')
+        img = await http.get(saved['logo_url'])
+        assert img.status == 200 and img.content_type == 'image/png'
+        assert (await img.read()).startswith(b'\x89PNG')
+        info = await (await http.get('/api/company-logo')).json()
+        assert info['saved'] is True and info['filename'] == 'logo.png'
+
+        # A campaign created without its own logo upload reuses the saved one.
+        created = await (await http.post('/api/campaigns', json={
+            'prompt': 'Promote our yoga batch'})).json()
+        cid = created['campaign']['id']
+        assert created['campaign']['logo_url'].endswith('/logo')
+        logo_resp = await http.get(created['campaign']['logo_url'])
+        assert logo_resp.status == 200
+        camp = await _campaign_poll(http, cid)
+        assert camp['status'] == 'ready'
+    assert any('company logo' in u for u in counters['users'])
+
+
 async def test_campaign_failed_phase_retry_keeps_successes(db):
     '''A failed phase marks the campaign failed; retrying it re-runs only
     that phase onward, keeping earlier outputs (LLM call counts prove it).'''
@@ -3136,6 +3167,33 @@ async def test_apply_overrides_restores_feature_toggles(db):
     assert cfg2.files is None
 
 
+def test_campaign_language_phrase_defaults_to_simple_english():
+    from sirchatalot.dashboard import DashboardServer
+    vague = 'Hindi, English, or Hinglish or indian regional language'
+    assert 'everyday English' in DashboardServer._campaign_language_phrase(vague)
+    assert DashboardServer._campaign_language_phrase('') != ''
+    assert 'everyday English' in DashboardServer._campaign_language_phrase('')
+    assert DashboardServer._campaign_language_phrase('Hindi') == 'Hindi'
+
+
+def test_campaign_composite_logo_overlays_logo():
+    import base64
+    from io import BytesIO
+    from PIL import Image
+    from sirchatalot.dashboard import DashboardServer
+    base_buf = BytesIO()
+    Image.new('RGB', (200, 150), (20, 120, 200)).save(base_buf, format='PNG')
+    logo_buf = BytesIO()
+    Image.new('RGBA', (40, 20), (255, 0, 0, 255)).save(logo_buf, format='PNG')
+    logo_b64 = base64.b64encode(logo_buf.getvalue()).decode()
+    out, ctype = DashboardServer._campaign_composite_logo(
+        base_buf.getvalue(), 'image/png', logo_b64)
+    assert ctype == 'image/png' and out != base_buf.getvalue()
+    im = Image.open(BytesIO(out)).convert('RGB')
+    assert im.size == (200, 150)
+    assert im.getpixel((10, 10)) != (20, 120, 200)
+
+
 def test_dashboard_campaign_ui_present():
     '''Campaign Studio: create view, phase stepper, preview, saved list.'''
     with open('web/dashboard.html', 'r', encoding='utf-8') as f:
@@ -3154,7 +3212,8 @@ def test_dashboard_campaign_ui_present():
                    'previewCampSaved', 'CAMP_PHASES',
                    'Understanding Request', 'Final Compilation',
                    'id="campLinks"', 'id="campLinksEdit"', 'campLinksText',
-                   '🔗'):
+                   'data-act="camp-logo-save"', 'saveCompanyLogo',
+                   'id="campLogoFile"', '🔗'):
         assert marker in html, marker
     assert 'Hashtags' not in html
     assert 'campHashtags' not in html
