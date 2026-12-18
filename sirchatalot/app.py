@@ -570,10 +570,15 @@ def build_application(cfg: AppConfig, db: Database,
         await ingest_common_files(services)
         from sirchatalot.broadcasts import ScheduleService
         from sirchatalot.model_registry import summary_engine
+        try:
+            templates_coll = db.collection('broadcast_templates')
+        except Exception:
+            templates_coll = None
         scheduler = ScheduleService(db, services.groups, application.bot,
                                     admin_id=cfg.telegram.admin_id,
                                     engine=summary_engine(services.registry),
-                                    web_search=services.web_search)
+                                    web_search=services.web_search,
+                                    templates_coll=templates_coll)
         application.bot_data['scheduler'] = scheduler
         scheduler.start()
         learning_service = getattr(services, 'learning', None)

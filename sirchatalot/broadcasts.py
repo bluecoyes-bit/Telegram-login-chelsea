@@ -463,9 +463,12 @@ class ScheduleService:
         return text[:2000] or None
 
     async def _run_entry(self, entry: dict, now: datetime) -> int:
-        # Interpret the entry in its own timezone (default: server local).
+        # Interpret the entry in its own timezone. An empty timezone means
+        # Asia/Kolkata (the operators' timezone): Render servers run UTC,
+        # and without this a "16:01" schedule would silently fire at
+        # 21:31 IST instead of 16:01 IST.
         tz = None
-        zone_name = str(entry.get('timezone') or '')
+        zone_name = str(entry.get('timezone') or '').strip() or 'Asia/Kolkata'
         if zone_name:
             try:
                 from zoneinfo import ZoneInfo

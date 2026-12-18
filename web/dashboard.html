@@ -4290,6 +4290,7 @@ async function renderAutomation(){
       <div class="field"><label>Message</label><textarea id="schText" rows="2" placeholder="What should be posted?"></textarea></div>
       <div class="field"><label>Or AI topic (writes it at send time)</label><input id="schAi" placeholder="e.g. Monday motivation for the fitness group"></div>
       <div class="f2"><div class="field"><label>Time</label><input type="time" id="schTime" value="09:00"></div><div class="field"><label>Date (blank = daily)</label><input type="date" id="schDate"></div></div>
+      <div class="field"><label>Timezone</label><select id="schTz"><option value="Asia/Kolkata">Asia/Kolkata (IST)</option><option value="">Server time (UTC on Render)</option><option value="Asia/Dubai">Asia/Dubai</option><option value="America/New_York">America/New_York</option><option value="Europe/London">Europe/London</option></select><div class="hint" style="margin-top:5px">Time is interpreted in this timezone. Default is IST so it fires at the time you pick.</div></div>
       <div class="field"><label>Groups (blank = all verified groups)</label><div class="pick-list" id="schGroupPicks" style="max-height:120px">${activeGroups().length?activeGroups().map(g=>`<label class="pick"><input type="checkbox" data-sch-group="${esc(g.chat_id)}" ${state.schGroups.has(String(g.chat_id))?'checked':''}><span class="nm">${esc(g.title||g.chat_id)}<small class="sub">${esc(g.chat_id)} · ${esc(g.status)}</small></span></label>`).join(''):'<div class="hint">No groups yet</div>'}</div></div>
       <label class="check" style="margin-bottom:9px"><input type="checkbox" id="schNotify" checked>Notify admin after sending</label>
       <button class="btn primary wide" data-act="schedule-add">${icon('i-calendar')}Add schedule</button>
@@ -4340,7 +4341,7 @@ async function addSchedule(){
   if(!Number.isFinite(hour)){toast('Choose a valid time',true);return}
   const groups=$$('[data-sch-group]').filter(x=>x.checked).map(x=>x.dataset.schGroup);
   try{
-    const body={hour,minute,date:$('#schDate')?.value||'',text,ai_prompt:ai,group_ids:groups,verified_only:!groups.length,notify_admin:$('#schNotify')?.checked,kind:'text'};
+    const body={hour,minute,date:$('#schDate')?.value||'',timezone:$('#schTz')?.value||'Asia/Kolkata',text,ai_prompt:ai,group_ids:groups,verified_only:!groups.length,notify_admin:$('#schNotify')?.checked,kind:'text'};
     if(tplId)body.template_id=tplId;
     await post('/api/schedule',body);
     const d=await api('/api/schedule');state.schedules=d.schedules||[];

@@ -953,6 +953,42 @@ async def test_group_member_and_message_actions(api):
     assert denied.status == 400
 
 
+async def test_schedule_default_timezone_is_kolkata(api, db):
+    '''Schedules without an explicit timezone fire in Asia/Kolkata, not in
+    the server's (UTC on Render) local time — a 16:01 IST schedule must not
+    wait until 21:31 IST. Also covers the production app.py wiring of
+    templates_coll into ScheduleService.'''
+    from datetime import datetime, timezone
+
+    from sirchatalot.broadcasts import ScheduleService
+    from sirchatalot.groups import GroupStore
+
+    await api.post('/api/groups', json={'chat_id': '-100', 'title': 'A'})
+
+    class Bot:
+        def __init__(self):
+            self.messages = []
+
+        async def send_message(self, **kwargs):
+            self.messages.append(kwargs)
+            return type('M', (), {'message_id': 3})()
+
+    bot = Bot()
+    service = ScheduleService(db, GroupStore(db), bot, admin_id=999)
+    # 2026-11-26 10:31 UTC == 16:01 IST. Empty timezone => IST default.
+    await db.save_scheduled({
+        'id': 'ist1', 'hour': 16, 'minute': 1, 'date': '',
+        'kind': 'text', 'text': 'IST hello', 'group_ids': ['-100'],
+        'verified_only': False, 'enabled': True})
+    await service.tick(datetime(2026, 11, 26, 10, 31, tzinfo=timezone.utc))
+    assert any(m.get('text') == 'IST hello' for m in bot.messages), bot.messages
+
+    # app.py must hand the templates collection to the production scheduler
+    src = open('sirchatalot/app.py', encoding='utf-8').read()
+    assert 'templates_coll=templates_coll' in src
+    assert "db.collection('broadcast_templates')" in src
+
+
 async def test_broadcast_inline_buttons(api, db):
     '''Composer inline buttons validate, ride the immediate broadcast,
     persist on templates, and attach to template schedules.'''
@@ -2353,6 +2389,8 @@ def test_dashboard_broadcast_hub_tabs_and_templates():
     # Inline buttons: plus button below the textarea, row editor + preview
     assert html.index('id="bcText"') < html.index('id="bcButtons"') \
         < html.index('id="bcTemplateName"')
+    # New schedule form carries an explicit timezone (default IST)
+    assert 'id="schTz"' in html and 'Asia/Kolkata' in html
     for marker in ('data-act="bc-btn-add"', 'bcCleanButtons',
                    'renderBcButtons', 'addBcButton', 'data-btn-label',
                    'data-btn-url', "buttons:bcCleanButtons"):
