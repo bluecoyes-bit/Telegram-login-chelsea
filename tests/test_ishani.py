@@ -953,8 +953,95 @@ async def test_group_member_and_message_actions(api):
     assert denied.status == 400
 
 
+async def test_broadcast_inline_buttons(api, db):
+    '''Composer inline buttons validate, ride the immediate broadcast,
+    persist on templates, and attach to template schedules.'''
+    from datetime import datetime
+
+    from sirchatalot.broadcasts import BroadcastService, ScheduleService
+    from sirchatalot.groups import GroupStore
+
+    # validation: only https/http/tg URL buttons with labels survive
+    cleaned = BroadcastService.clean_inline_buttons([
+        {'label': ' Join ', 'url': 'https://example.com/join'},
+        {'label': 'Bad', 'url': 'javascript:alert(1)'},
+        {'label': '', 'url': 'https://example.com/no-label'},
+        {'label': 'No url', 'url': ''},
+        {'label': 'Dup', 'url': 'https://example.com/join'},
+        {'label': 'Group', 'url': 'tg://join?invite=abc'},
+        {'label': 'Spaces', 'url': 'https://example.com/a b'},
+    ])
+    assert cleaned == [
+        {'label': 'Join', 'url': 'https://example.com/join'},
+        {'label': 'Group', 'url': 'tg://join?invite=abc'},
+    ]
+    markup = BroadcastService.inline_keyboard(cleaned)
+    assert markup is not None
+    rows = markup.inline_keyboard
+    assert [[(b.text, b.url) for b in row] for row in rows] == [
+        [('Join', 'https://example.com/join')],
+        [('Group', 'tg://join?invite=abc')],
+    ]
+    assert BroadcastService.inline_keyboard([]) is None
+    assert BroadcastService.clean_inline_buttons('nope') == []
+
+    await api.post('/api/groups', json={'chat_id': '-100', 'title': 'A'})
+    buttons = [
+        {'label': 'Join us', 'url': 'https://example.com/join'},
+        {'label': 'Channel', 'url': 'https://t.me/example'},
+    ]
+
+    # immediate broadcast carries the markup to Telegram
+    api.moderation_calls.clear()
+    sent = await (await api.post('/api/broadcasts', json={
+        'actor_id': 999, 'kind': 'text', 'text': 'Hello buttons',
+        'buttons': buttons, 'group_ids': ['-100']})).json()
+    assert sent['ok'] is True and sent['sent'] == 1
+    calls = [kw for kind, kw in api.moderation_calls if kind == 'send_message']
+    assert len(calls) == 1
+    assert 'reply_markup' in calls[0]
+    kb = calls[0]['reply_markup'].inline_keyboard
+    assert [[(b.text, b.url) for b in row] for row in kb] == [
+        [('Join us', 'https://example.com/join')],
+        [('Channel', 'https://t.me/example')],
+    ]
+
+    # template persists buttons; scheduling snapshots them onto the entry
+    tpl = await (await api.post('/api/broadcast-templates', json={
+        'name': 'Btn template', 'text': 'Template body', 'kind': 'text',
+        'buttons': buttons})).json()
+    assert tpl['template']['buttons'] == buttons
+    tpl_id = tpl['template']['id']
+    sched = await (await api.post('/api/schedule', json={
+        'hour': 8, 'minute': 15, 'template_id': tpl_id,
+        'group_ids': ['-100'], 'verified_only': False})).json()
+    assert sched['schedule']['buttons'] == buttons
+
+    class Bot:
+        def __init__(self):
+            self.messages = []
+
+        async def send_message(self, **kwargs):
+            self.messages.append(kwargs)
+            return type('M', (), {'message_id': 11})()
+
+    bot = Bot()
+    service = ScheduleService(
+        db, GroupStore(db), bot, admin_id=999,
+        templates_coll=db.collection('broadcast_templates'))
+    await service.tick(datetime(2026, 11, 26, 8, 15))
+    assert len(bot.messages) == 1
+    assert 'reply_markup' in bot.messages[0]
+    kb2 = bot.messages[0]['reply_markup'].inline_keyboard
+    assert [[(b.text, b.url) for b in row] for row in kb2] == [
+        [('Join us', 'https://example.com/join')],
+        [('Channel', 'https://t.me/example')],
+    ]
+
+
 async def test_broadcast_templates_and_media_schedule(api, db):
     '''Saved template CRUD (with staged media) + scheduling a template:
+    media uploads once, file_id cached, later runs reuse it.'''    '''Saved template CRUD (with staged media) + scheduling a template:
     media uploads once, file_id cached, later runs reuse it.'''
     import base64
     from datetime import datetime
@@ -2256,10 +2343,20 @@ def test_dashboard_broadcast_hub_tabs_and_templates():
                    'useBroadcastTemplate', 'renderScheduleFromTemplate',
                    'id="schTemplate"', 'template_id', 'loadTemplates'):
         assert marker in html, marker
-    # Tabs live in the broadcast header, not above the card on the page
+    # Tabs live in the broadcast header only — the old Broadcast title row
+    # (icon/subtitle/targets badge) is gone, only the tab switch remains.
     assert html.index('id="bcHubTabsSlot"') > html.index('bc-modal-head')
+    assert 'id="bcHeaderCount"' not in html
+    assert 'Message, media and recipients — review, then send' not in html
     assert 'page.innerHTML=bcHubTabsHtml()' not in html
     assert "view.innerHTML=bcHubTabsHtml()+view.innerHTML" not in html
+    # Inline buttons: plus button below the textarea, row editor + preview
+    assert html.index('id="bcText"') < html.index('id="bcButtons"') \
+        < html.index('id="bcTemplateName"')
+    for marker in ('data-act="bc-btn-add"', 'bcCleanButtons',
+                   'renderBcButtons', 'addBcButton', 'data-btn-label',
+                   'data-btn-url', "buttons:bcCleanButtons"):
+        assert marker in html, marker
     # Automation is no longer a sidebar nav item (tab inside Broadcast hub)
     assert 'data-nav="automation"' not in html
     assert 'data-nav="broadcast"' in html

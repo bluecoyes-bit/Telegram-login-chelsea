@@ -5973,6 +5973,8 @@ class DashboardServer:
         send_kwargs = {
             'actor_id': actor, 'kind': kind,
             'text': str(body.get('text') or ''),
+            'buttons': BroadcastService.clean_inline_buttons(
+                body.get('buttons')),
             'group_ids': body.get('group_ids'),
             'user_ids': body.get('user_ids'),
             'all_users': bool(body.get('all_users')),
@@ -6145,6 +6147,8 @@ class DashboardServer:
             'id': str(doc.get('_id')),
             'name': doc.get('name') or '',
             'text': doc.get('text') or '',
+            'buttons': BroadcastService.clean_inline_buttons(
+                doc.get('buttons')),
             'kind': doc.get('kind') or 'text',
             'has_media': bool(doc.get('media_data')),
             'media_name': doc.get('media_name') or '',
@@ -6168,6 +6172,7 @@ class DashboardServer:
         body = await self._json(request)
         name = str(body.get('name') or '').strip()[:120]
         text = str(body.get('text') or '')[:4000]
+        buttons = BroadcastService.clean_inline_buttons(body.get('buttons'))
         kind_in = str(body.get('kind') or '').casefold()
         if kind_in and kind_in not in MEDIA_METHODS:
             return self._fail('Unsupported media type')
@@ -6218,7 +6223,8 @@ class DashboardServer:
         now = datetime.now(timezone.utc)
         if existing:
             update = {'name': name or existing.get('name') or 'Untitled template',
-                      'text': text, 'kind': kind, 'updated_at': now}
+                      'text': text, 'buttons': buttons,
+                      'kind': kind, 'updated_at': now}
             if media_upload:
                 update.update({
                     'media_data': media_upload['data'],
@@ -6239,6 +6245,7 @@ class DashboardServer:
             'name': name or (text.strip().splitlines()[0][:60] if text.strip()
                              else 'Untitled template'),
             'text': text,
+            'buttons': buttons,
             'kind': kind,
             'media_data': media_upload['data'] if media_upload else '',
             'media_name': media_upload['filename'] if media_upload else '',
@@ -6283,6 +6290,13 @@ class DashboardServer:
                 text = str(template_doc.get('text') or '').strip()
         if not text and not ai_prompt_early:
             return self._fail('Message text is required')
+        # Inline buttons: explicit body buttons win; otherwise snapshot the
+        # template's buttons so the schedule is stable if the template is
+        # later edited.
+        buttons = BroadcastService.clean_inline_buttons(body.get('buttons'))
+        if not buttons and template_doc:
+            buttons = BroadcastService.clean_inline_buttons(
+                template_doc.get('buttons'))
         try:
             hour = int(body.get('hour'))
             minute = int(body.get('minute', 0))
@@ -6334,6 +6348,7 @@ class DashboardServer:
             'notify_admin': bool(body.get('notify_admin')),
             'ai_prompt': str(body.get('ai_prompt') or '').strip()[:500],
             'text': text[:4000],
+            'buttons': buttons,
             'group_ids': [str(x) for x in (body.get('group_ids') or [])],
             'verified_only': bool(body.get('verified_only', True)),
             'enabled': body.get('enabled', True) is not False,

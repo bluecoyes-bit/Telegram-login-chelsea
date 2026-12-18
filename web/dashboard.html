@@ -577,6 +577,16 @@ box-shadow:inset 0 1px 0 rgba(255,255,255,.24),0 24px 50px -18px rgba(0,0,0,.75)
 .bct-acts{display:flex;gap:6px;flex-wrap:wrap;margin-top:auto}
 .tpl-name-wrap{display:flex;gap:6px;align-items:center;margin-bottom:8px}
 .tpl-name-wrap input{flex:1;min-width:0}
+.bc-btns-head{display:flex;align-items:center;gap:8px;margin-bottom:7px}
+.bc-btn-add{width:26px;height:26px;flex:none;border-radius:9px;display:grid;place-items:center;border:1px solid rgba(139,92,246,.35);background:rgba(139,92,246,.14);color:#c4b5fd;font-size:15px;line-height:1;cursor:pointer}
+.bc-btn-add:hover{background:rgba(139,92,246,.26)}
+.bc-btn-add:disabled{opacity:.4;cursor:not-allowed}
+.bc-btn-row{display:grid;grid-template-columns:1fr 1.6fr auto;gap:6px;margin-bottom:6px;align-items:center}
+.bc-btn-row input{min-width:0}
+.bc-btn-del{width:26px;height:26px;flex:none;border-radius:8px;display:grid;place-items:center;border:1px solid rgba(251,113,133,.3);background:rgba(251,113,133,.1);color:#fda4af;cursor:pointer}
+.bc-btns-preview{display:flex;flex-direction:column;gap:4px;margin-top:8px}
+.bc-btns-preview .fake-btn{border:1px solid var(--line);border-radius:10px;padding:6px 10px;font-size:11px;color:var(--muted);text-align:center;background:rgba(255,255,255,.03)}
+.bc-btns-empty{font-size:10.5px;color:var(--muted2)}
 /* ---------- drawer ---------- */
 .backdrop{position:fixed;inset:0;z-index:80;background:rgba(2,5,12,.62);backdrop-filter:blur(5px);opacity:0;pointer-events:none;transition:.28s}
 .backdrop.on{opacity:1;pointer-events:auto}
@@ -1109,7 +1119,7 @@ const state={
   chatSessionId:'main',chatSessions:[],sessionsOpen:false,userPanelOpen:false,
   toolsOpen:false,toolToggles:null,userToolsOpen:false,userToolToggles:null,
   bcHubTab:'broadcast',
-  bc:{tab:'groups',groups:new Set(),users:new Set(),allUsers:false,media:null,aiToken:'',schedule:false,time:'09:00',date:'',busy:false,lastAttempt:null,lastFailed:[]},
+  bc:{tab:'groups',groups:new Set(),users:new Set(),allUsers:false,media:null,aiToken:'',buttons:[],schedule:false,time:'09:00',date:'',busy:false,lastAttempt:null,lastFailed:[]},
   aiPlan:null,schGroups:new Set(),promptDraft:'',
   imgGenerating:false,imgJobId:null,imgPollTimer:null,imgPollFails:0,imgRetryMode:'',imgJobStarted:0,imgLastPrompt:'',invStatusTimer:null,settingsLiveTimer:null,
   campTab:'create',camp:{id:null,data:null,refFile:null,logoFile:null,companyLogo:'',logoSavePick:false,pollTimer:null,pollFails:0,busy:false},campOpen:{},campList:[],campPreviewKey:'',
@@ -1416,12 +1426,6 @@ async function renderStudio(){
     <div class="bc-overlay-backdrop" data-act="broadcast-close"></div>
     <section class="card bc-modal" role="dialog" aria-modal="true" aria-label="Broadcast">
       <div class="comp-head bc-modal-head bc-hub-head" id="bcHubHead">
-        <div class="bc-hub-head-row">
-          <div class="ci" style="width:34px;height:34px;border-radius:11px;display:grid;place-items:center;background:rgba(244,114,182,.12);color:#f9a8d4;border:1px solid rgba(244,114,182,.18);flex:none">${icon('i-mega')}</div>
-          <div style="min-width:0"><b>Broadcast</b><small>Message, media and recipients — review, then send</small></div>
-          <span class="badge violet" id="bcHeaderCount" style="margin-left:auto">0 targets</span>
-          <button class="icon-btn" data-act="broadcast-close" title="Close">${icon('i-x')}</button>
-        </div>
         <div id="bcHubTabsSlot"></div>
       </div>
       <div class="bc-modal-body">
@@ -1434,6 +1438,14 @@ async function renderStudio(){
             <div class="comp-section">
               <textarea id="bcText" rows="6" placeholder="Write the announcement, or use 'Use in broadcast' on a chat reply…" oninput="onBcText()"></textarea>
               <div class="char-count" id="bcCount">0 / 4096</div>
+            </div>
+            <div class="comp-section">
+              <div class="bc-btns-head">
+                <button class="bc-btn-add" data-act="bc-btn-add" id="bcBtnAdd" title="Add inline button">+</button>
+                <span class="hint">Inline buttons <span id="bcBtnCount"></span></span>
+              </div>
+              <div id="bcButtons"></div>
+              <div id="bcButtonsPreview"></div>
             </div>
             <div class="comp-section tpl-name-wrap">
               <input id="bcTemplateName" placeholder="Template name (optional)" maxlength="120">
@@ -1490,7 +1502,7 @@ async function renderStudio(){
   }
   loadBcForm();applyBcFormDom();
   try{const bd=localStorage.getItem(BC_DRAFT_KEY);if(bd&&$('#bcText'))$('#bcText').value=bd;}catch(e){}
-  renderMedia();renderBcPicks();updateWho();onBcText();
+  renderMedia();renderBcButtons();renderBcPicks();updateWho();onBcText();
   await refreshChat();
   loadSessions();loadToolToggles();
 }
@@ -1523,7 +1535,7 @@ async function renderBroadcast(){
   view.innerHTML='';
   view.appendChild(page);
   applyBcFormDom();
-  renderMedia();renderBcPicks();updateWho();onBcText();
+  renderMedia();renderBcButtons();renderBcPicks();updateWho();onBcText();
 }
 function bcHubTabsHtml(){
   const t=state.bcHubTab||'broadcast';
@@ -1537,14 +1549,72 @@ async function loadTemplates(){
   try{const d=await api('/api/broadcast-templates');state.templates=d.templates||[];}catch(e){toast(e.message,true)}
   return state.templates;
 }
+function bcCleanButtons(list){
+  return (Array.isArray(list)?list:[]).map(b=>{
+    const label=String((b&&b.label)||'').trim().slice(0,64);
+    const url=String((b&&b.url)||'').trim().slice(0,1024);
+    return (label&&url&&/^(https?:\/\/|tg:\/\/)/i.test(url)&&!/\s/.test(url))?{label,url}:null;
+  }).filter(Boolean).slice(0,8);
+}
+function bcReadButtons(){
+  const rows=$$('#bcButtons .bc-btn-row');
+  const out=[];
+  rows.forEach(r=>{
+    const label=(r.querySelector('[data-btn-label]')?.value||'').trim();
+    const url=(r.querySelector('[data-btn-url]')?.value||'').trim();
+    if(label||url)out.push({label,url});
+  });
+  state.bc.buttons=bcCleanButtons(out);
+  return state.bc.buttons;
+}
+function renderBcButtons(){
+  const box=$('#bcButtons');if(!box)return;
+  const cur=state.bc.buttons||[];
+  box.innerHTML=cur.length?cur.map((b,i)=>`<div class="bc-btn-row">
+    <input data-btn-label placeholder="Button label" maxlength="64" value="${esc(b.label||'')}">
+    <input data-btn-url placeholder="https://… or tg://…" value="${esc(b.url||'')}">
+    <button class="bc-btn-del" data-act="bc-btn-del" data-i="${i}" title="Remove button">✕</button>
+  </div>`).join(''):'<div class="bc-btns-empty">No buttons yet — tap <b>+</b> to add one below the message.</div>';
+  const add=$('#bcBtnAdd');if(add)add.disabled=cur.length>=8;
+  const cnt=$('#bcBtnCount');if(cnt)cnt.textContent=cur.length?`(${cur.length}/8)`:'';
+  const prev=$('#bcButtonsPreview');
+  if(prev)prev.innerHTML=cur.length?`<div class="bc-btns-preview">${cur.map(b=>`<div class="fake-btn">${esc(b.label)} — ${esc(b.url)}</div>`).join('')}</div>`:'';
+  $$('#bcButtons input').forEach(inp=>{
+    if(inp.dataset.bcBtnBound)return;inp.dataset.bcBtnBound='1';
+    inp.addEventListener('input',()=>{bcReadButtons();saveBcForm();syncBcButtonsPreview();});
+  });
+}
+function syncBcButtonsPreview(){
+  bcReadButtons();
+  const prev=$('#bcButtonsPreview');if(!prev)return;
+  const cur=state.bc.buttons||[];
+  prev.innerHTML=cur.length?`<div class="bc-btns-preview">${cur.map(b=>`<div class="fake-btn">${esc(b.label)} — ${esc(b.url)}</div>`).join('')}</div>`:'';
+  const cnt=$('#bcBtnCount');if(cnt)cnt.textContent=cur.length?`(${cur.length}/8)`:'';
+}
+function addBcButton(){
+  bcReadButtons();
+  if((state.bc.buttons||[]).length>=8)return toast('Maximum 8 inline buttons',true);
+  state.bc.buttons=[...(state.bc.buttons||[]),{label:'',url:''}];
+  renderBcButtons();saveBcForm();
+  const inputs=$$('#bcButtons .bc-btn-row:last-child input');
+  if(inputs[0])inputs[0].focus();
+}
+function removeBcButton(i){
+  bcReadButtons();
+  const raw=$$('#bcButtons .bc-btn-row').map(r=>({label:(r.querySelector('[data-btn-label]')?.value||'').trim(),url:(r.querySelector('[data-btn-url]')?.value||'').trim()}));
+  raw.splice(i,1);
+  state.bc.buttons=bcCleanButtons(raw);
+  renderBcButtons();saveBcForm();
+}
 async function saveCurrentAsTemplate(el){
   const text=($('#bcText')?.value||'').trim();
   const media=state.bc.media,aiToken=state.bc.aiToken;
+  const buttons=bcReadButtons();
   if(!text&&!media&&!aiToken)return toast('Write a message or attach media first',true);
   const name=($('#bcTemplateName')?.value||'').trim();
   if(el){el.disabled=true;const old=el.innerHTML;el.innerHTML='Saving…';el.dataset.old=old;}
   try{
-    const body={name,text,kind:media?media.kind:(aiToken?'photo':'text')};
+    const body={name,text,kind:media?media.kind:(aiToken?'photo':'text'),buttons};
     if(media?.token)body.media_token=media.token;
     else if(aiToken)body.image_token=aiToken;
     const d=await post('/api/broadcast-templates',body);
@@ -1568,6 +1638,8 @@ async function useBroadcastTemplate(id){
   await renderBroadcast();
   if($('#bcText'))$('#bcText').value=t.text||'';
   if($('#bcTemplateName'))$('#bcTemplateName').value=t.name||'';
+  state.bc.buttons=bcCleanButtons(t.buttons||[]);
+  renderBcButtons();
   onBcText();
   if(t.has_media){
     try{
@@ -1604,7 +1676,7 @@ async function renderBroadcastTemplates(){
     return `<div class="bct-card">${media}<div class="bct-body">
       <b title="${esc(t.name)}">${esc(t.name||'Untitled template')}</b>
       <p>${esc(t.text||'(media only)')}</p>
-      <span class="hint">${esc(t.kind)}${t.has_media?' · '+esc(t.media_name||'media'):''} · ${esc(fmtTime(t.updated_at))}</span>
+      <span class="hint">${esc(t.kind)}${t.has_media?' · '+esc(t.media_name||'media'):''}${(t.buttons||[]).length?' · '+t.buttons.length+' button(s)':''} · ${esc(fmtTime(t.updated_at))}</span>
       <div class="bct-acts">
         <button class="mini" data-act="bct-use" data-id="${esc(t.id)}">Use in broadcast</button>
         <button class="mini" data-act="bct-schedule" data-id="${esc(t.id)}">Schedule</button>
@@ -2847,7 +2919,7 @@ function saveBcForm(){
     localStorage.setItem(BC_FORM_KEY,JSON.stringify({
       groups:[...state.bc.groups],users:[...state.bc.users],allUsers:!!state.bc.allUsers,tab:state.bc.tab,
       schedule:!!state.bc.schedule,time:state.bc.time||$('#bcTime')?.value||'09:00',date:state.bc.date||$('#bcDate')?.value||'',
-      media,aiToken:state.bc.aiToken||''
+      media,aiToken:state.bc.aiToken||'',buttons:bcCleanButtons(state.bc.buttons||[])
     }));
   }catch(e){}
 }
@@ -2863,6 +2935,7 @@ function loadBcForm(){
     state.bc.schedule=!!d.schedule;
     state.bc.time=d.time||'09:00';state.bc.date=d.date||'';
     state.bc.aiToken=d.aiToken||'';
+    state.bc.buttons=bcCleanButtons(d.buttons||[]);
     if(d.media&&(d.media.token||d.media.filename))state.bc.media={...d.media,token:d.media.token||d.media.media_token||'',url:d.media.url||''};
     // Drop restored selections that no longer exist (left groups / gone users).
     if(state.groups?.length){const live=new Set(activeGroups().map(g=>String(g.chat_id)));state.bc.groups=new Set([...state.bc.groups].filter(id=>live.has(id)));}
@@ -2914,7 +2987,6 @@ function updateWho(){
     ].filter(Boolean).join('');
     who.innerHTML=(chips||'<span class="hint">Pick at least one recipient</span>')+((!hasText&&!media)?'<span class="hint">No message yet — write it here, or use "Use in broadcast" on a chat reply</span>':'');
   }
-  const hc=$('#bcHeaderCount');if(hc)hc.textContent=total+' target'+(total===1?'':'s');
   const rc=$('#bcRecCount');if(rc)rc.textContent=(g+u+(all?1:0));
   const btn=$('#bcSendBtn');
   if(btn){
@@ -3026,8 +3098,8 @@ async function performBroadcast(payload){
     // until the send fully succeeds).
     if(!num(r.failed)){
       if(state.bc.media?.url)URL.revokeObjectURL(state.bc.media.url);
-      state.bc.media=null;state.bc.aiToken='';
-      if($('#bcText'))$('#bcText').value='';onBcText();renderMedia();
+      state.bc.media=null;state.bc.aiToken='';state.bc.buttons=[];
+      if($('#bcText'))$('#bcText').value='';onBcText();renderMedia();renderBcButtons();
     }
     const d=await api('/api/broadcasts');state.broadcasts=d.history||[];
     return r;
@@ -3039,6 +3111,7 @@ async function broadcastSend(){
   const text=($('#bcText')?.value||'').trim();
   const groups=[...state.bc.groups],users=state.bc.allUsers?[]:[...state.bc.users];
   const media=state.bc.media,aiToken=state.bc.aiToken;
+  const buttons=bcReadButtons();
   if(!groups.length&&!users.length&&!state.bc.allUsers){toast('Select at least one recipient',true);return}
   if(!text&&!media&&!aiToken){toast('Write a message or attach media first',true);return}
   const result=$('#bcResult');
@@ -3050,7 +3123,7 @@ async function broadcastSend(){
     if(!Number.isFinite(hour)){toast('Choose a valid time',true);return}
     try{
       state.bc.busy=true;updateWho();
-      await post('/api/schedule',{hour,minute,date:$('#bcDate')?.value||'',text,group_ids:groups,verified_only:false,notify_admin:true,kind:'text'});
+      await post('/api/schedule',{hour,minute,date:$('#bcDate')?.value||'',text,buttons,group_ids:groups,verified_only:false,notify_admin:true,kind:'text'});
       if(result)result.innerHTML=`<div class="result"><b>Scheduled</b>${groups.length} group(s) · ${String(hour).padStart(2,'0')}:${String(minute).padStart(2,'0')}${$('#bcDate')?.value?' on '+esc($('#bcDate').value):' daily'}</div>`;
       toast('Broadcast scheduled');
       const d=await api('/api/schedule');state.schedules=d.schedules||[];
@@ -3059,7 +3132,7 @@ async function broadcastSend(){
     return;
   }
   const audience=groups.length&&(users.length||state.bc.allUsers)?'all':(groups.length?'groups':'users');
-  const payload={kind:media?media.kind:(aiToken?'photo':'text'),text,media_token:media?.token||'',image_token:aiToken||'',group_ids:groups,user_ids:users,all_users:state.bc.allUsers,audience};
+  const payload={kind:media?media.kind:(aiToken?'photo':'text'),text,buttons,media_token:media?.token||'',image_token:aiToken||'',group_ids:groups,user_ids:users,all_users:state.bc.allUsers,audience};
   state.bc.lastAttempt=payload;
   await performBroadcast(payload);
 }
@@ -4241,7 +4314,7 @@ function renderSchedules(){
   box.innerHTML=state.schedules.length?state.schedules.map(s=>`<div class="sched">
     <div class="time"><b>${String(s.hour).padStart(2,'0')}:${String(s.minute||0).padStart(2,'0')}</b><small>${s.date?esc(s.date.slice(5)):'daily'}</small></div>
     <div class="grow"><b class="tt">${esc(s.template_name?('Template: '+s.template_name):(s.ai_prompt?('AI: '+s.ai_prompt):s.text)||'No text')}</b>
-      <div class="meta">${s.enabled?'<span class="badge lime">on</span>':'<span class="badge red">off</span>'} ${s.template_id?'<span class="badge violet">template</span>':''} ${s.ai_prompt?'<span class="badge violet">AI writes</span>':''} ${(s.group_ids||[]).length?s.group_ids.length+' group(s)':'verified groups'}</div>
+      <div class="meta">${s.enabled?'<span class="badge lime">on</span>':'<span class="badge red">off</span>'} ${s.template_id?'<span class="badge violet">template</span>':''} ${(s.buttons||[]).length?'<span class="badge violet">'+s.buttons.length+' button(s)</span>':''} ${s.ai_prompt?'<span class="badge violet">AI writes</span>':''} ${(s.group_ids||[]).length?s.group_ids.length+' group(s)':'verified groups'}</div>
     </div>
     <div class="row" style="gap:3px;flex:none"><button class="mini" data-act="schedule-toggle" data-id="${esc(s.id)}" data-on="${s.enabled?'0':'1'}">${s.enabled?'Disable':'Enable'}</button><button class="mini" data-act="schedule-del" data-id="${esc(s.id)}">✕</button></div>
   </div>`).join(''):'<div class="empty">No scheduled posts yet</div>';
@@ -4626,6 +4699,8 @@ async function handleAction(act,el){
       renderBcPicks();const cb=$('#bcAllUsers');if(cb)cb.checked=false;return;
     }
     case 'bc-media-clear':return clearBcMedia();
+    case 'bc-btn-add':return addBcButton();
+    case 'bc-btn-del':return removeBcButton(Number(el.dataset.i||0));
     case 'bc-send':return broadcastSend();
     case 'bc-resend-failed':{
       const failed=state.bc.lastFailed||[],base=state.bc.lastAttempt;

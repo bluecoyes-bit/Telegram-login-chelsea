@@ -57,6 +57,57 @@ class BroadcastService:
         self.center = center
         self.bot = bot
 
+    @staticmethod
+    def clean_inline_buttons(value, limit: int = 8) -> list[dict]:
+        '''Validate operator-supplied inline buttons ([{label, url}]).
+
+        Buttons are URL buttons only: https/http/tg links. Labels are
+        trimmed to Telegram's practical length and rows are flattened to
+        one button per row (the dashboard composer builds one per row).
+        Invalid entries are dropped; duplicates by URL are removed.'''
+        if not isinstance(value, (list, tuple)):
+            return []
+        out, seen = [], set()
+        for item in value:
+            if isinstance(item, dict):
+                label = str(item.get('label') or '').strip()
+                url = str(item.get('url') or '').strip()
+            else:
+                label, url = str(item or '').strip(), ''
+                if '|' in label:
+                    label, url = (p.strip() for p in label.split('|', 1))
+            if not label or not url:
+                continue
+            low = url.casefold()
+            if not (low.startswith(('https://', 'http://', 'tg://'))):
+                continue
+            if any(ch.isspace() for ch in url):
+                continue
+            if low in seen:
+                continue
+            seen.add(low)
+            out.append({'label': label[:64], 'url': url[:1024]})
+            if len(out) >= limit:
+                break
+        return out
+
+    @staticmethod
+    def inline_keyboard(buttons):
+        '''Build a python-telegram-bot InlineKeyboardMarkup (one button per
+        row) from cleaned buttons, or None when there is nothing to show.
+        Plain bot doubles without the telegram library get None — callers
+        must not invent a fake markup object.'''
+        cleaned = BroadcastService.clean_inline_buttons(buttons)
+        if not cleaned:
+            return None
+        try:
+            from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+        except Exception:
+            return None
+        return InlineKeyboardMarkup(
+            [[InlineKeyboardButton(b['label'], url=b['url'])]
+             for b in cleaned])
+
     async def _allowed_group_ids(self, actor_id: int):
         role = await self.center.role_for(actor_id)
         if role == ROLE_MASTER:
@@ -147,7 +198,7 @@ class BroadcastService:
 
     async def send(self, *, actor_id: int, kind: str, text: str,
                    group_ids=None, user_ids=None, all_users=False,
-                   media=None, delete_after_seconds: float = 0,
+                   media=None, buttons=None, delete_after_seconds: float = 0,
                    audience: str = 'all', on_progress=None) -> dict:
         '''Send to the selected targets. `on_progress`, when given, is
         awaited after every target with a cumulative
@@ -166,6 +217,8 @@ class BroadcastService:
         text = str(text or '')
         if not text and kind != 'text':
             text = ''
+        buttons = self.clean_inline_buttons(buttons)
+        markup = self.inline_keyboard(buttons)
         role, allowed = await self._allowed_group_ids(actor_id)
         requested = [str(x) for x in (group_ids or []) if str(x).strip()]
         if audience == 'users':
@@ -224,6 +277,8 @@ class BroadcastService:
                     kwargs[kind] = self._media_for_target(media)
                     if text:
                         kwargs['caption'] = text[:1024]
+                if markup is not None:
+                    kwargs['reply_markup'] = markup
                 message = await self._send_with_retry(method, kwargs)
                 item['ok'] = True
                 item['message_id'] = getattr(message, 'message_id', None)
@@ -252,6 +307,8 @@ class BroadcastService:
                         kwargs[kind] = self._media_for_target(media)
                         if text:
                             kwargs['caption'] = text[:1024]
+                    if markup is not None:
+                        kwargs['reply_markup'] = markup
                     message = await self._send_with_retry(method, kwargs)
                     item['ok'] = True
                     item['message_id'] = getattr(message, 'message_id', None)
@@ -274,6 +331,7 @@ class BroadcastService:
             'scope': 'selected' if requested else 'all_authorized',
             'audience': audience,
             'text': text[:4000],
+            'buttons': buttons,
             'delete_after_seconds': float(delete_after_seconds or 0),
             'sent': sent,
             'failed': failed,
@@ -471,6 +529,19 @@ class ScheduleService:
             # A media schedule without media sends as plain text instead
             # of failing on every target.
             kind = 'text'
+        # Inline buttons: prefer the entry's own snapshot, fall back to the
+        # template's current buttons for template-backed schedules.
+        buttons = BroadcastService.clean_inline_buttons(entry.get('buttons'))
+        if template_id and not buttons and self._templates_coll is not None:
+            try:
+                tdoc = await self._templates_coll.find_one(
+                    {'_id': template_id})
+                if tdoc:
+                    buttons = BroadcastService.clean_inline_buttons(
+                        tdoc.get('buttons'))
+            except Exception:
+                logger.debug('Could not load template buttons', exc_info=True)
+        markup = BroadcastService.inline_keyboard(buttons)
         entry_sent = 0
         entry_text = str(entry.get('text') or '')
         if entry.get('ai_prompt'):
@@ -495,6 +566,8 @@ class ScheduleService:
                     kwargs[kind] = media_file_id
                     if text:
                         kwargs['caption'] = text[:1024]
+                if markup is not None:
+                    kwargs['reply_markup'] = markup
                 message = await method(**kwargs)
                 entry_sent += 1
                 delete_after = float(entry.get('delete_after_seconds') or 0)
