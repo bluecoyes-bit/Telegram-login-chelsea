@@ -259,6 +259,27 @@ class MemoryConfig(StrictModel):
     max_items: int = Field(default=30, ge=1)
 
 
+def default_files_config() -> FilesConfig:
+    '''Default RAG configuration for cloud deploys that have no YAML config:
+    the bundled local ONNX embeddings need no API key, and the example
+    config's max_distance of 1.0 also lets lexical retrieval work when the
+    embedding model is unavailable.'''
+    return FilesConfig(embeddings=EmbeddingsConfig(provider='local'),
+                       max_distance=1.0)
+
+
+def default_feature_config(attr: str):
+    '''Fallback config when a dashboard feature flag re-enables a section
+    that the env-only bootstrap config does not carry.'''
+    if attr == 'web':
+        return WebConfig()
+    if attr == 'files':
+        return default_files_config()
+    if attr == 'memory':
+        return MemoryConfig()
+    return None
+
+
 class McpServerConfig(StrictModel):
     name: str
     # stdio transport
@@ -380,6 +401,10 @@ def _bootstrap_raw() -> dict:
         'telegram': {'token': os.environ.get('TELEGRAM_TOKEN', '')},
         'models': [{'name': 'bootstrap', 'model': 'bootstrap'}],
         'default_model': 'bootstrap',
+        # Knowledge base/RAG is part of the product (dashboard documents,
+        # group knowledge, campaigns); enable it with the bundled local
+        # embeddings so the deploy does not depend on an OpenAI key.
+        'files': default_files_config().model_dump(),
     }
 
 

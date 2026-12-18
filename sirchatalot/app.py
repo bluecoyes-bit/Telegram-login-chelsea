@@ -163,31 +163,21 @@ async def _document_text(services: Services, owner: str, filename: str,
     return None
 
 
-async def reindex_if_embeddings_changed(services: Services,
-                                        files_dir: str = './data/files') -> None:
-    '''
-    Vectors from different embedding models are incompatible. Track the
-    configured embeddings identity in the DB; when it changes, drop the vector
-    store and re-embed every registered file from its original in GridFS.
-    '''
-    if services.files_rag is None:
-        return
-    fingerprint = embeddings_fingerprint(services.cfg)
-    stored = await services.db.get_meta('embeddings_fingerprint')
-    if stored == fingerprint:
-        return
-    if stored is None and await services.files_rag.count() == 0:
-        await services.db.set_meta('embeddings_fingerprint', fingerprint)
-        return
+async def reindex_registered_documents(services: Services,
+                                       files_dir: str = './data/files',
+                                       ) -> tuple[int, int, int]:
+    '''Process every registered document from its stored original.
 
-    logger.warning('Embeddings changed (%s -> %s); reindexing all files...',
-                   stored, fingerprint)
-    print('Embeddings model changed — reindexing all uploaded files, please wait...')
-    await services.files_rag.reset()
+    Covers both the user-facing ``files`` registry and originals that were
+    only stored through the document registry (e.g. a group's transcript /
+    admin-statements memory), skipping anything already handled by the
+    first pass. Returns (reindexed, missing, failed).'''
     reindexed = missing = failed = 0
+    handled = set()
     for owner in await services.db.list_file_owners():
         for entry in await services.db.list_files(owner):
             filename = entry['filename']
+            handled.add((str(owner), str(filename)))
             text = await _document_text(services, owner, filename, files_dir)
             if text is None:
                 logger.warning('Source file missing, dropping from registry: %s/%s',
@@ -203,6 +193,50 @@ async def reindex_if_embeddings_changed(services: Services,
                 failed += 1
                 await services.db.upsert_file(owner, filename, entry['summary'], False)
                 logger.error('Could not reindex %s/%s', owner, filename)
+    for doc in await services.db.list_rag_documents():
+        owner = str(doc.get('owner') or '')
+        filename = str(doc.get('filename') or '')
+        if not owner or not filename or owner == 'chatlogs' \
+                or (owner, filename) in handled:
+            continue
+        text = await _document_text(services, owner, filename, files_dir)
+        if text is None:
+            missing += 1
+            continue
+        if await services.files_rag.process_text(
+                text, user_id=owner, filename=filename):
+            reindexed += 1
+        else:
+            failed += 1
+            logger.error('Could not reindex %s/%s', owner, filename)
+    return reindexed, missing, failed
+
+
+async def reindex_if_embeddings_changed(services: Services,
+                                        files_dir: str = './data/files') -> None:
+    '''
+    Vectors from different embedding models are incompatible. Track the
+    configured embeddings identity in the DB; when it changes, drop the
+    chunks and re-embed every registered file from its stored original.
+    '''
+    if services.files_rag is None:
+        return
+    fingerprint = embeddings_fingerprint(services.cfg)
+    stored = await services.db.get_meta('embeddings_fingerprint')
+    if stored == fingerprint:
+        return
+    if stored is None and await services.files_rag.count() == 0:
+        await services.db.set_meta('embeddings_fingerprint', fingerprint)
+        return
+
+    logger.warning('Embeddings changed (%s -> %s); reindexing all files...',
+                   stored, fingerprint)
+    print('Embeddings model changed — reindexing all uploaded files, please wait...')
+    # Keep the document registry: it points at originals stored in S3/GridFS
+    # and is needed to read them back for re-embedding.
+    await services.db.delete_chunks({})
+    reindexed, missing, failed = await reindex_registered_documents(
+        services, files_dir)
     await services.db.set_meta('embeddings_fingerprint', fingerprint)
     logger.warning('Reindexing done: %s ok, %s missing, %s failed',
                    reindexed, missing, failed)
