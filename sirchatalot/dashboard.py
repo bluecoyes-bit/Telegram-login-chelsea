@@ -1232,9 +1232,20 @@ class DashboardServer:
                 return {scheme['name']: token}
         return {'Authorization': f'Bearer {token}'}
 
+    @staticmethod
+    def _normalize_invokeai_base(url) -> str:
+        '''InvokeAI's API root is the server origin (paths start with
+        /api/v1/...). Operators often paste an OpenAI-style base ending
+        in /v1; strip it so /openapi.json discovery hits the server root
+        instead of the web UI's catch-all HTML route.'''
+        base = str(url or '').strip().rstrip('/')
+        if base.endswith('/v1'):
+            base = base[:-3].rstrip('/')
+        return base
+
     async def _invokeai_resolve(self):
-        configured = (
-            await self.db.get_meta('invokeai_server_url') or '').strip().rstrip('/')
+        configured = self._normalize_invokeai_base(
+            await self.db.get_meta('invokeai_server_url') or '')
         bases = [configured] if configured else [self.INVOKEAI_DEFAULT_URL]
         for base in bases:
             disc = await self._invokeai_discover(base)
@@ -1649,9 +1660,10 @@ class DashboardServer:
         data['auth_failed'] = auth_failed
         if not probe_ok:
             data['error'] = (
-                'InvokeAI server is reachable but authentication failed — '
-                'set a valid API token in Settings → Image generation '
-                '(InvokeAI), then retry.' if auth_failed else
+                'InvokeAI is reachable but the API token was rejected '
+                '(expired or invalid) — sign in to InvokeAI again and paste '
+                'a fresh token in Settings → Image generation (InvokeAI), '
+                'then retry.' if auth_failed else
                 f'InvokeAI API probe failed at {base}. '
                 'Check the server, then retry.')
             return self._ok(**data)
@@ -1675,7 +1687,7 @@ class DashboardServer:
         # write a setting when its key is present (and, for the token,
         # non-blank — the form's token field is always blank after a save).
         if 'server_url' in body:
-            url = str(body.get('server_url') or '').strip().rstrip('/')
+            url = self._normalize_invokeai_base(body.get('server_url'))
             if url and not url.startswith(('http://', 'https://')):
                 return self._fail('Server URL must start with http:// or https://')
             await self.db.set_meta('invokeai_server_url', url)

@@ -2449,7 +2449,7 @@ async def test_dashboard_images_status_requires_auth_probe(db):
         assert bad['reachable'] is True
         assert bad['connected'] is False
         assert bad['authenticated'] is False and bad['auth_failed'] is True
-        assert 'authentication failed' in bad['error']
+        assert 'token was rejected' in bad['error']
 
         async def ok_call(base, disc_, method, path, json_body=None,
                           timeout=30):
@@ -2779,6 +2779,15 @@ async def test_dashboard_images_settings_never_returns_token(api, db):
     status = await (await api.get('/api/images/status')).json()
     assert status['image_model'] == 'model-key-2'
     assert status['server_url'] == 'http://127.0.0.1:9999'
+
+    # An OpenAI-style base ending in /v1 is normalized to the InvokeAI
+    # server root; otherwise discovery fetches /v1/openapi.json and gets
+    # the web UI's HTML catch-all (false "not reachable").
+    resp = await api.post('/api/images/settings', json={
+        'server_url': 'http://127.0.0.1:9999/v1/'})
+    body = await resp.json()
+    assert body['server_url'] == 'http://127.0.0.1:9999'
+    assert await db.get_meta('invokeai_server_url') == 'http://127.0.0.1:9999'
 
 
 def test_dashboard_images_ui_present():
