@@ -3658,9 +3658,19 @@ class DashboardServer:
         artwork on the badge itself is preserved), and empty transparent
         borders are trimmed so placement is tight. Returns (image, changed).
         '''
-        from PIL import ImageDraw
+        from PIL import Image, ImageDraw
         img = logo.convert('RGBA')
         changed = False
+        # Bound the (Python-level) flood-fill cost on slow CPUs: logos are
+        # only ever displayed small, so work at a capped resolution.
+        pixels = img.width * img.height
+        if pixels > 900_000:
+            scale = (900_000 / pixels) ** 0.5
+            resample = getattr(Image, 'Resampling', Image).LANCZOS
+            img = img.resize(
+                (max(1, int(img.width * scale)),
+                 max(1, int(img.height * scale))), resample)
+            changed = True
         if img.getchannel('A').getextrema()[0] >= 250:
             corners = [img.getpixel((0, 0)),
                        img.getpixel((img.width - 1, 0)),
@@ -3688,20 +3698,37 @@ class DashboardServer:
     @staticmethod
     def _campaign_logo_png_bytes(raw: bytes):
         '''Cleaned/trimmed PNG bytes for serving a logo, or None when the
-        original bytes are already fine (or anything fails).'''
+        original bytes are already fine (or anything fails). Results are
+        cached by content hash so repeat serves don't re-clean.'''
         if not raw:
             return None
+        cache = getattr(DashboardServer, '_logo_clean_cache', None)
+        if cache is None:
+            cache = DashboardServer._logo_clean_cache = OrderedDict()
+        digest = None
+        try:
+            digest = hashlib.sha256(raw).hexdigest()
+        except Exception:
+            digest = None
+        if digest is not None and digest in cache:
+            cache.move_to_end(digest)
+            return cache[digest]
+        result = None
         try:
             from PIL import Image
             with Image.open(BytesIO(raw)) as im:
                 prepared, changed = DashboardServer._campaign_logo_prepare(im)
-                if not changed:
-                    return None
-                out = BytesIO()
-                prepared.save(out, format='PNG')
-                return out.getvalue()
+                if changed:
+                    out = BytesIO()
+                    prepared.save(out, format='PNG')
+                    result = out.getvalue()
         except Exception:
-            return None
+            result = None
+        if digest is not None:
+            cache[digest] = result
+            while len(cache) > 4:
+                cache.popitem(last=False)
+        return result
 
     @staticmethod
     def _campaign_composite_logo(data, ctype, logo_b64, logo_type=''):

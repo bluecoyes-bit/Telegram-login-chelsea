@@ -3232,6 +3232,9 @@ def test_campaign_logo_prepare_removes_white_background_and_trims():
     cleaned = DashboardServer._campaign_logo_png_bytes(buf.getvalue())
     assert cleaned is not None
     assert Image.open(BytesIO(cleaned)).getpixel((0, 0))[3] < 128
+    # Second call is served from the content-hash cache with same result.
+    assert DashboardServer._campaign_logo_png_bytes(
+        buf.getvalue()) == cleaned
 
 
 async def test_company_logo_white_background_served_transparent(db):
