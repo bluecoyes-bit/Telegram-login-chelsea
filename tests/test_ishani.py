@@ -2244,17 +2244,22 @@ def test_dashboard_broadcast_is_overlay_not_composer_card():
 
 
 def test_dashboard_broadcast_hub_tabs_and_templates():
-    '''Broadcast page has a top tab switch (Broadcast / Saved Templates /
-    Automation); Automation moved out of the sidebar into the hub, and
-    templates can be scheduled from Automation.'''
+    '''Broadcast page has a tab switch (Broadcast / Saved Templates /
+    Automation) inside the page header; Automation moved out of the
+    sidebar into the hub, and templates can be scheduled from Automation.'''
     with open('web/dashboard.html', 'r', encoding='utf-8') as f:
         html = f.read()
-    for marker in ('bcHubTabsHtml', 'bc-hub-tabs', "data-act=\"bc-hub\"",
+    for marker in ('bcHubTabsHtml', 'bc-hub-tabs', 'bcHubTabsSlot',
+                   "data-act=\"bc-hub\"",
                    'Saved Templates', 'renderBroadcastTemplates',
                    '/api/broadcast-templates', 'saveCurrentAsTemplate',
                    'useBroadcastTemplate', 'renderScheduleFromTemplate',
                    'id="schTemplate"', 'template_id', 'loadTemplates'):
         assert marker in html, marker
+    # Tabs live in the broadcast header, not above the card on the page
+    assert html.index('id="bcHubTabsSlot"') > html.index('bc-modal-head')
+    assert 'page.innerHTML=bcHubTabsHtml()' not in html
+    assert "view.innerHTML=bcHubTabsHtml()+view.innerHTML" not in html
     # Automation is no longer a sidebar nav item (tab inside Broadcast hub)
     assert 'data-nav="automation"' not in html
     assert 'data-nav="broadcast"' in html

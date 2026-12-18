@@ -561,9 +561,11 @@ box-shadow:inset 0 1px 0 rgba(255,255,255,.24),0 24px 50px -18px rgba(0,0,0,.75)
 .tabs button{border:0;background:transparent;color:var(--muted);padding:7px 13px;border-radius:9px;font-size:11.5px;font-weight:700;display:flex;align-items:center;gap:6px;transition:.18s}
 .tabs button.on{background:rgba(139,92,246,.22);color:#fff}
 .tabs button b{font-size:9.5px;background:rgba(255,255,255,.1);padding:1px 6px;border-radius:99px}
-.bc-hub-tabs{width:100%;margin-bottom:14px}
+.bc-hub-tabs{width:100%;margin:0}
 .bc-hub-tabs button{flex:1;justify-content:center}
 .bc-hub-tabs button.on{background:linear-gradient(135deg,rgba(139,92,246,.34),rgba(244,114,182,.22));color:#fff}
+.bc-hub-head{display:flex;flex-direction:column;gap:10px}
+.bc-hub-head-row{display:flex;align-items:center;gap:10px;min-width:0}
 .bct-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px}
 .bct-card{border:1px solid var(--line);border-radius:16px;background:rgba(255,255,255,.028);overflow:hidden;display:flex;flex-direction:column}
 .bct-card:hover{border-color:rgba(139,92,246,.35)}
@@ -1413,11 +1415,14 @@ async function renderStudio(){
   <div class="bc-overlay" id="bcOverlay">
     <div class="bc-overlay-backdrop" data-act="broadcast-close"></div>
     <section class="card bc-modal" role="dialog" aria-modal="true" aria-label="Broadcast">
-      <div class="comp-head bc-modal-head">
-        <div class="ci" style="width:34px;height:34px;border-radius:11px;display:grid;place-items:center;background:rgba(244,114,182,.12);color:#f9a8d4;border:1px solid rgba(244,114,182,.18);flex:none">${icon('i-mega')}</div>
-        <div style="min-width:0"><b>Broadcast</b><small>Message, media and recipients — review, then send</small></div>
-        <span class="badge violet" id="bcHeaderCount" style="margin-left:auto">0 targets</span>
-        <button class="icon-btn" data-act="broadcast-close" title="Close">${icon('i-x')}</button>
+      <div class="comp-head bc-modal-head bc-hub-head" id="bcHubHead">
+        <div class="bc-hub-head-row">
+          <div class="ci" style="width:34px;height:34px;border-radius:11px;display:grid;place-items:center;background:rgba(244,114,182,.12);color:#f9a8d4;border:1px solid rgba(244,114,182,.18);flex:none">${icon('i-mega')}</div>
+          <div style="min-width:0"><b>Broadcast</b><small>Message, media and recipients — review, then send</small></div>
+          <span class="badge violet" id="bcHeaderCount" style="margin-left:auto">0 targets</span>
+          <button class="icon-btn" data-act="broadcast-close" title="Close">${icon('i-x')}</button>
+        </div>
+        <div id="bcHubTabsSlot"></div>
       </div>
       <div class="bc-modal-body">
         <div class="bc-modal-grid">
@@ -1501,7 +1506,8 @@ async function renderBroadcast(){
   if(tab==='automation'){
     await renderAutomation();
     const view=$('#view');
-    if(view){view.innerHTML=bcHubTabsHtml()+view.innerHTML;}
+    const head=document.querySelector('#view .card-h');
+    if(head)head.insertAdjacentHTML('afterend',bcHubTabsHtml());
     return;
   }
   await renderStudio();
@@ -1509,9 +1515,10 @@ async function renderBroadcast(){
   const view=$('#view');
   if(!modal||!view)return;
   modal.querySelector('[data-act="broadcast-close"]')?.remove();
+  const slot=modal.querySelector('#bcHubTabsSlot');
+  if(slot)slot.innerHTML=bcHubTabsHtml();
   const page=document.createElement('div');
   page.className='bc-page';
-  page.innerHTML=bcHubTabsHtml();
   page.appendChild(modal);
   view.innerHTML='';
   view.appendChild(page);
@@ -1605,7 +1612,7 @@ async function renderBroadcastTemplates(){
       </div>
     </div></div>`;
   }).join('');
-  $('#view').innerHTML=bcHubTabsHtml()+`<section class="card"><div class="card-h"><div class="ci" style="background:rgba(244,114,182,.12);color:#f9a8d4;border-color:rgba(244,114,182,.18)">${icon('i-check')}</div><div><h2>Saved Templates</h2><p>Reusable posts — text${state.templates.some(t=>t.has_media)?' + media':''}. Save from Broadcast with “Add as Template”.</p></div><div class="right"><span class="badge violet">${state.templates.length} saved</span></div></div>
+  $('#view').innerHTML=`<section class="card bc-hub-head"><div class="bc-hub-head-row"><div class="ci" style="background:rgba(244,114,182,.12);color:#f9a8d4;border-color:rgba(244,114,182,.18)">${icon('i-check')}</div><div><h2>Saved Templates</h2><p>Reusable posts — text${state.templates.some(t=>t.has_media)?' + media':''}. Save from Broadcast with “Add as Template”.</p></div><div class="right"><span class="badge violet">${state.templates.length} saved</span></div></div>${bcHubTabsHtml()}
   ${cards?`<div class="bct-grid">${cards}</div>`:`<div class="empty">No templates yet — open <b>Broadcast</b>, write a post (media optional), then click <b>Add as Template</b>.</div>`}
   </section>`;
 }
