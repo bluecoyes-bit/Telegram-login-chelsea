@@ -3361,6 +3361,9 @@ class DashboardServer:
         except Exception:
             return self._fail('No company logo saved', 404)
         ctype = await self.db.get_meta('campaign_logo_type') or 'image/png'
+        cleaned = self._campaign_logo_png_bytes(raw)
+        if cleaned is not None:
+            raw, ctype = cleaned, 'image/png'
         return web.Response(body=raw, content_type=ctype,
                             headers={'Cache-Control': 'no-store'})
 
@@ -3633,40 +3636,104 @@ class DashboardServer:
             request, 'reference_data', 'reference_type')
 
     async def campaigns_logo(self, request):
-        return await self._campaign_serve_bytes(
-            request, 'logo_data', 'logo_type')
+        doc = await self._campaign_doc(request.match_info['cid'])
+        if not doc or not doc.get('logo_data'):
+            return self._fail('File not found', 404)
+        try:
+            raw = base64.b64decode(doc['logo_data'])
+        except Exception:
+            return self._fail('File not found', 404)
+        ctype = doc.get('logo_type') or 'image/png'
+        cleaned = self._campaign_logo_png_bytes(raw)
+        if cleaned is not None:
+            raw, ctype = cleaned, 'image/png'
+        return web.Response(body=raw, content_type=ctype)
+
+    @staticmethod
+    def _campaign_logo_prepare(logo):
+        '''RGBA logo ready to overlay: an opaque near-white background that
+        touches the edges is flood-removed to transparent (interior white
+        artwork on the badge itself is preserved), and empty transparent
+        borders are trimmed so placement is tight. Returns (image, changed).
+        '''
+        from PIL import ImageDraw
+        img = logo.convert('RGBA')
+        changed = False
+        if img.getchannel('A').getextrema()[0] >= 250:
+            corners = [img.getpixel((0, 0)),
+                       img.getpixel((img.width - 1, 0)),
+                       img.getpixel((0, img.height - 1)),
+                       img.getpixel((img.width - 1, img.height - 1))]
+            def _near_white(px):
+                return px[0] >= 230 and px[1] >= 230 and px[2] >= 230
+            if all(_near_white(px) for px in corners):
+                original = img.copy()
+                for xy in ((0, 0), (img.width - 1, 0),
+                           (0, img.height - 1), (img.width - 1, img.height - 1)):
+                    ImageDraw.floodfill(img, xy, (0, 0, 0, 0), thresh=40)
+                hist = img.getchannel('A').histogram()
+                transparent_px = sum(hist[:128])
+                if transparent_px <= 0.92 * img.width * img.height:
+                    changed = True
+                else:
+                    img = original
+        bbox = img.getchannel('A').getbbox()
+        if bbox and bbox != (0, 0, img.width, img.height):
+            img = img.crop(bbox)
+            changed = True
+        return img, changed
+
+    @staticmethod
+    def _campaign_logo_png_bytes(raw: bytes):
+        '''Cleaned/trimmed PNG bytes for serving a logo, or None when the
+        original bytes are already fine (or anything fails).'''
+        if not raw:
+            return None
+        try:
+            from PIL import Image
+            with Image.open(BytesIO(raw)) as im:
+                prepared, changed = DashboardServer._campaign_logo_prepare(im)
+                if not changed:
+                    return None
+                out = BytesIO()
+                prepared.save(out, format='PNG')
+                return out.getvalue()
+        except Exception:
+            return None
 
     @staticmethod
     def _campaign_composite_logo(data, ctype, logo_b64, logo_type=''):
         '''Overlay the campaign's company logo at the top-left of the image
-        sent to Telegram, matching the dashboard preview. Falls back to the
-        original image if anything fails.'''
+        sent to Telegram, matching the dashboard preview: the logo is pasted
+        directly (no background card) with a soft drop shadow. Falls back to
+        the original image if anything fails.'''
         if not data or not logo_b64:
             return data, ctype
         try:
-            from PIL import Image, ImageDraw
+            from PIL import Image, ImageFilter
             img = Image.open(BytesIO(data)).convert('RGBA')
-            logo = Image.open(BytesIO(base64.b64decode(logo_b64))).convert('RGBA')
+            logo, _changed = DashboardServer._campaign_logo_prepare(
+                Image.open(BytesIO(base64.b64decode(logo_b64))))
             if logo.width <= 0 or logo.height <= 0:
                 return data, ctype
             w, h = img.size
-            target_h = max(18, int(min(h * 0.12, w * 0.18)))
-            scale = target_h / float(logo.height)
+            target_h = max(24, int(h * 0.12))
+            target_w = max(1, int(logo.width * target_h / float(logo.height)))
+            max_w = int(w * 0.34)
+            if target_w > max_w:
+                target_w = max_w
+                target_h = max(1, int(logo.height * target_w
+                                      / float(logo.width)))
             resample = getattr(Image, 'Resampling', Image).LANCZOS
-            logo = logo.resize(
-                (max(1, int(logo.width * scale)), target_h), resample)
-            pad_x = max(4, int(target_h * 0.16))
-            pad_y = max(3, int(target_h * 0.12))
-            card = Image.new('RGBA', (logo.width + 2 * pad_x,
-                                      logo.height + 2 * pad_y), (0, 0, 0, 0))
-            draw = ImageDraw.Draw(card)
-            radius = max(4, int(target_h * 0.18))
-            draw.rounded_rectangle(
-                (0, 0, card.width - 1, card.height - 1), radius=radius,
-                fill=(255, 255, 255, 220))
-            card.alpha_composite(logo, (pad_x, pad_y))
-            margin = max(8, int(min(w, h) * 0.025))
-            img.alpha_composite(card, (margin, margin))
+            logo = logo.resize((target_w, target_h), resample)
+            margin = max(10, int(min(w, h) * 0.03))
+            shadow = Image.new('RGBA', logo.size, (0, 0, 0, 0))
+            shadow.putalpha(
+                logo.getchannel('A').point(lambda a: int(a * 0.35)))
+            shadow = shadow.filter(
+                ImageFilter.GaussianBlur(radius=max(2, int(target_h * 0.05))))
+            img.alpha_composite(shadow, (margin + 2, margin + 3))
+            img.alpha_composite(logo, (margin, margin))
             out = BytesIO()
             if str(ctype or '').lower() in ('image/jpeg', 'image/jpg',
                                             'image/webp'):

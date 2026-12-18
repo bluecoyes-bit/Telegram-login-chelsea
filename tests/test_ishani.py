@@ -3200,7 +3200,57 @@ def test_campaign_composite_logo_overlays_logo():
     assert ctype == 'image/png' and out != base_buf.getvalue()
     im = Image.open(BytesIO(out)).convert('RGB')
     assert im.size == (200, 150)
-    assert im.getpixel((10, 10)) != (20, 120, 200)
+    # Logo itself is pasted directly at the top-left margin (10,10)...
+    assert im.getpixel((12, 12)) == (255, 0, 0)
+    # ...with NO white background card behind it (corner keeps base color).
+    assert im.getpixel((2, 2)) == (20, 120, 200)
+
+
+def test_campaign_logo_prepare_removes_white_background_and_trims():
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+    from sirchatalot.dashboard import DashboardServer
+    src = Image.new('RGB', (100, 60), (255, 255, 255))
+    draw = ImageDraw.Draw(src)
+    draw.rounded_rectangle([20, 10, 80, 50], radius=8, fill=(200, 0, 0))
+    draw.rectangle([40, 25, 60, 35], fill=(255, 255, 255))
+    prepared, changed = DashboardServer._campaign_logo_prepare(src)
+    assert changed is True
+    # White edge-connected background became transparent and was trimmed.
+    assert prepared.size == (61, 41)
+    assert prepared.getpixel((0, 0))[3] < 128
+    # Badge body and its interior white artwork stay opaque.
+    assert prepared.getpixel((5, 5)) == (200, 0, 0, 255)
+    assert prepared.getpixel((25, 20))[3] == 255
+    # PNG-bytes helper returns cleaned bytes for such logos.
+    buf = BytesIO()
+    src.save(buf, format='PNG')
+    cleaned = DashboardServer._campaign_logo_png_bytes(buf.getvalue())
+    assert cleaned is not None
+    assert Image.open(BytesIO(cleaned)).getpixel((0, 0))[3] < 128
+
+
+async def test_company_logo_white_background_served_transparent(db):
+    import base64
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+    src = Image.new('RGB', (120, 70), (255, 255, 255))
+    draw = ImageDraw.Draw(src)
+    draw.rounded_rectangle([25, 12, 95, 58], radius=8, fill=(200, 0, 0))
+    buf = BytesIO()
+    src.save(buf, format='PNG')
+    server, _counters = await _campaign_stub_server(db)
+    async with TestClient(TestServer(server._app())) as http:
+        saved = await (await http.post('/api/company-logo', json={
+            'filename': 'badge.png', 'content_type': 'image/png',
+            'data': base64.b64encode(buf.getvalue()).decode()})).json()
+        assert saved['saved'] is True
+        resp = await http.get(saved['logo_url'])
+        assert resp.status == 200 and resp.content_type == 'image/png'
+        served = Image.open(BytesIO(await resp.read())).convert('RGBA')
+        # Served trimmed with the white background removed.
+        assert served.width < 120
+        assert served.getpixel((0, 0))[3] < 128
 
 
 def test_dashboard_campaign_ui_present():
@@ -3226,6 +3276,8 @@ def test_dashboard_campaign_ui_present():
         assert marker in html, marker
     assert 'Hashtags' not in html
     assert 'campHashtags' not in html
+    assert '.camp-logo-overlay' in html
+    assert 'background:rgba(255,255,255,.82)' not in html
 
 
 async def test_dashboard_model_test_connection(api, db):

@@ -814,7 +814,7 @@ box-shadow:inset 0 1px 0 rgba(255,255,255,.24),0 24px 50px -18px rgba(0,0,0,.75)
 .camp-preview-grid{display:grid;grid-template-columns:minmax(240px,1fr) minmax(0,1.15fr);gap:16px;align-items:start}
 .camp-img-wrap{position:relative;border-radius:16px;overflow:hidden;border:1px solid var(--line);background:rgba(255,255,255,.03)}
 .camp-img-wrap img{width:100%;display:block}
-.camp-logo-overlay{position:absolute;top:10px;left:10px;height:38px;max-width:46%;object-fit:contain;background:rgba(255,255,255,.82);border-radius:9px;padding:4px 7px}
+.camp-logo-overlay{position:absolute;top:12px;left:12px;height:54px;width:auto;max-width:40%;object-fit:contain;filter:drop-shadow(0 2px 5px rgba(0,0,0,.35));pointer-events:none}
 .camp-img-actions{display:flex;flex-wrap:wrap;gap:7px;margin-top:10px}
 .camp-final-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px;padding-top:14px;border-top:1px solid var(--line)}
 .camp-saved-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px}
@@ -2037,6 +2037,14 @@ function campLinksText(links){
     .map(l=>`${l&&l.label?String(l.label)+' | ':''}${l&&l.url?String(l.url):''}`)
     .filter(Boolean).join('\n');
 }
+function campImgSrc(url,w){
+  if(!url)return '';
+  const s=String(url);
+  if(s.startsWith('/api/')&&!s.startsWith('/api/company-logo/')){
+    return s+(s.includes('?')?'&':'?')+'w='+(w||480);
+  }
+  return s;
+}
 function campPreviewHtml(data){
   const final=(data&&data.final)||{};
   const hasFinal=final.headline||final.copy||data?.image_url;
@@ -2047,7 +2055,7 @@ function campPreviewHtml(data){
   }
   const approved=data.status==='approved';
   const logo=data.logo_url?`<img class="camp-logo-overlay" src="${esc(data.logo_url)}" alt="Logo">`:'';
-  const img=data.image_url?`<img src="${esc(data.image_url)}" alt="Campaign image">`:`<div class="camp-empty" style="border:0">No image yet — regenerate the image below.</div>`;
+  const img=data.image_url?`<img src="${esc(campImgSrc(data.image_url,960))}" alt="Campaign image" decoding="async">`:`<div class="camp-empty" style="border:0">No image yet — regenerate the image below.</div>`;
   const benefits=Array.isArray(final.benefits)?final.benefits.join('\n'):String(final.benefits||'');
   return `<div class="camp-preview">
     <div class="card-h" style="margin-bottom:13px">
@@ -2311,7 +2319,7 @@ async function renderCampSaved(){
     const img=c.approved_snapshot?.image_url||c.image_url||'';
     const title=shown.headline||c.prompt||'Untitled campaign';
     return `<div class="camp-card">
-      ${img?`<div class="camp-card-img"><img src="${esc(img)}" alt=""><button class="camp-use-btn" data-act="camp-use-broadcast" data-id="${esc(c.id)}" title="Stage this campaign image and text in the broadcast composer">${icon('i-mega')}Use in broadcast</button></div>`:`<div class="camp-card-img" style="display:grid;place-items:center;color:var(--muted2)">${icon('i-image')}</div>`}
+      ${img?`<div class="camp-card-img"><img src="${esc(campImgSrc(img,480))}" alt="" loading="lazy" decoding="async"><button class="camp-use-btn" data-act="camp-use-broadcast" data-id="${esc(c.id)}" title="Stage this campaign image and text in the broadcast composer">${icon('i-mega')}Use in broadcast</button></div>`:`<div class="camp-card-img" style="display:grid;place-items:center;color:var(--muted2)">${icon('i-image')}</div>`}
       <div class="camp-card-body">
         <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">${campBadge(c)}<small style="color:var(--muted2);font-size:10px">${esc(fmtTime(c.updated_at))}</small></div>
         <b>${esc(title)}</b>
@@ -2356,7 +2364,7 @@ async function previewCampSaved(id){
     $('#campSavedSub').textContent=snap?'Approved version (preserved)':'Draft preview';
     const benefits=Array.isArray(shown.benefits)?shown.benefits.join('\n'):String(shown.benefits||'');
     body.innerHTML=`<div class="camp-preview-grid">
-      <div>${img?`<div class="camp-img-wrap"><img src="${esc(img)}" alt=""></div>`:'<div class="camp-empty">No image</div>'}
+      <div>${img?`<div class="camp-img-wrap"><img src="${esc(campImgSrc(img,960))}" alt="" loading="lazy" decoding="async"></div>`:'<div class="camp-empty">No image</div>'}
       <div class="camp-img-actions"><button class="btn sm primary" data-act="camp-saved-open" data-id="${esc(c.id)}">${icon('i-edit')}Reopen &amp; edit</button><button class="btn sm" data-act="camp-use-broadcast" data-id="${esc(c.id)}">${icon('i-mega')}Use in broadcast</button><button class="btn sm ghost" data-act="camp-duplicate" data-id="${esc(c.id)}">${icon('i-copy')}Duplicate</button></div></div>
       <div><div class="field"><label>Headline</label><input value="${esc(shown.headline||'')}" disabled></div>
       <div class="field"><label>Promotional copy</label><textarea rows="5" disabled>${esc(shown.copy||'')}</textarea></div>
