@@ -310,11 +310,16 @@ class DashboardServer:
         if services is not None and getattr(services, 'registry', None) is not None:
             from sirchatalot.model_registry import summary_engine
             engine = summary_engine(services.registry)
+        try:
+            templates_coll = self.db.collection(self.BROADCAST_TEMPLATES)
+        except Exception:
+            templates_coll = None
         return ScheduleService(
             self.db, self._group_store(),
             getattr(self.application, 'bot', None),
             admin_id=self.cfg.telegram.admin_id,
-            engine=engine, web_search=web_search)
+            engine=engine, web_search=web_search,
+            templates_coll=templates_coll)
 
     async def _refresh_menu(self):
         '''Keep Telegram's command menu in sync with enable/disable changes.'''
@@ -1142,6 +1147,7 @@ class DashboardServer:
     INVOKEAI_DEFAULT_URL = 'http://127.0.0.1:9090'
     GENERATED_IMAGES = 'generated_images'
     CAMPAIGNS = 'campaigns'
+    BROADCAST_TEMPLATES = 'broadcast_templates'
     # Campaign Studio pipeline phases, in execution order.
     CAMPAIGN_PHASES = ('understand', 'research', 'text', 'visual',
                        'image', 'compile')
@@ -3300,7 +3306,7 @@ class DashboardServer:
     # -- campaign endpoints --
 
     @staticmethod
-    def _campaign_decode_upload(value, field_label):
+    def _campaign_decode_upload(value, field_label, max_bytes=4 * 1024 * 1024):
         '''Validate a {filename, data} upload (dataURL or base64). Returns
         the storage dict, or raises RuntimeError with a readable message.'''
         if not value:
@@ -3313,8 +3319,9 @@ class DashboardServer:
             raw = DashboardServer._decode_data(str(value['data']))
         except RuntimeError:
             raise RuntimeError(f'{field_label} upload could not be read') from None
-        if len(raw) > 4 * 1024 * 1024:
-            raise RuntimeError(f'{field_label} is too large (max 4 MB)')
+        if len(raw) > max_bytes:
+            raise RuntimeError(f'{field_label} is too large '
+                               f'(max {max_bytes // 1024 // 1024} MB)')
         filename = str(value.get('filename') or '')
         content_type = str(value.get('content_type') or
                            mimetypes.guess_type(filename)[0] or '')
@@ -6125,12 +6132,155 @@ class DashboardServer:
         return self._ok(media_token=token, filename=filename,
                         content_type=content_type, kind=kind, size=len(data))
 
+    # ---- broadcast templates (saved posts: text + optional media) ----
+
+    def _templates_coll(self):
+        return self.db.collection(self.BROADCAST_TEMPLATES)
+
+    @staticmethod
+    def _template_view(doc: dict) -> dict:
+        if not doc:
+            return {}
+        return {
+            'id': str(doc.get('_id')),
+            'name': doc.get('name') or '',
+            'text': doc.get('text') or '',
+            'kind': doc.get('kind') or 'text',
+            'has_media': bool(doc.get('media_data')),
+            'media_name': doc.get('media_name') or '',
+            'media_type': doc.get('media_type') or '',
+            'media_kb': (len(doc.get('media_data') or '') * 3 // 4) // 1024,
+            'created_at': _json_safe(doc.get('created_at')),
+            'updated_at': _json_safe(doc.get('updated_at')),
+        }
+
+    async def broadcast_templates(self, request):
+        '''GET: list templates (no media bytes). POST: create/update one.
+
+        Media arrives as {filename, content_type, data} (base64), from a
+        fresh file upload or from a staged broadcast token. A template with
+        media sends that media with its caption text.'''
+        coll = self._templates_coll()
+        if request.method == 'GET':
+            docs = [doc async for doc in coll.find({}).sort('updated_at', -1)
+                    .limit(200)]
+            return self._ok(templates=[self._template_view(d) for d in docs])
+        body = await self._json(request)
+        name = str(body.get('name') or '').strip()[:120]
+        text = str(body.get('text') or '')[:4000]
+        kind_in = str(body.get('kind') or '').casefold()
+        if kind_in and kind_in not in MEDIA_METHODS:
+            return self._fail('Unsupported media type')
+        media_upload = None
+        media_token = str(body.get('media_token') or '')
+        image_token = str(body.get('image_token') or '')
+        if body.get('media'):
+            try:
+                media_upload = self._campaign_decode_upload(
+                    body.get('media'), 'Template media',
+                    max_bytes=20 * 1024 * 1024)
+            except RuntimeError as exc:
+                return self._fail(str(exc))
+        elif media_token:
+            staged = self._broadcast_media.get(media_token)
+            if staged is None:
+                return self._fail(
+                    'Staged media expired — attach the file again, then '
+                    'save as template.')
+            media_upload = {
+                'filename': staged.get('filename') or 'media',
+                'content_type': staged.get('content_type') or '',
+                'data': base64.b64encode(staged.get('data') or b'').decode(),
+            }
+            if kind_in in ('', 'text'):
+                kind_in = staged.get('kind') or 'photo'
+        elif image_token:
+            raw = self._ai_images.get(image_token)
+            if raw is None:
+                return self._fail(
+                    'Generated image expired — attach or generate it again.')
+            media_upload = {
+                'filename': 'ai-image.png',
+                'content_type': 'image/png',
+                'data': base64.b64encode(raw).decode(),
+            }
+            if kind_in in ('', 'text'):
+                kind_in = 'photo'
+        if not text.strip() and not media_upload and not body.get('id'):
+            return self._fail('Write a message or attach media first')
+        kind = kind_in or ('photo' if media_upload else 'text')
+        tid = str(body.get('id') or '').strip()
+        existing = None
+        if tid:
+            existing = await coll.find_one({'_id': tid})
+            if not existing:
+                return self._fail('Template not found', 404)
+        now = datetime.now(timezone.utc)
+        if existing:
+            update = {'name': name or existing.get('name') or 'Untitled template',
+                      'text': text, 'kind': kind, 'updated_at': now}
+            if media_upload:
+                update.update({
+                    'media_data': media_upload['data'],
+                    'media_name': media_upload['filename'],
+                    'media_type': media_upload['content_type'],
+                })
+            elif body.get('clear_media'):
+                update.update({'media_data': '', 'media_name': '',
+                               'media_type': '', 'kind': 'text'})
+            await coll.update_one({'_id': tid}, {'$set': update})
+            doc = await coll.find_one({'_id': tid})
+            return self._ok(template=self._template_view(doc or existing))
+        tid = secrets.token_hex(8)
+        while await coll.find_one({'_id': tid}):
+            tid = secrets.token_hex(8)
+        doc = {
+            '_id': tid,
+            'name': name or (text.strip().splitlines()[0][:60] if text.strip()
+                             else 'Untitled template'),
+            'text': text,
+            'kind': kind,
+            'media_data': media_upload['data'] if media_upload else '',
+            'media_name': media_upload['filename'] if media_upload else '',
+            'media_type': media_upload['content_type'] if media_upload else '',
+            'created_at': now, 'updated_at': now,
+        }
+        await coll.insert_one(doc)
+        return self._ok(template=self._template_view(doc))
+
+    async def broadcast_template_delete(self, request):
+        tid = str(request.match_info.get('tid') or '')
+        result = await self._templates_coll().delete_one({'_id': tid})
+        return self._ok(deleted=bool(result.deleted_count))
+
+    async def broadcast_template_media(self, request):
+        doc = await self._templates_coll().find_one(
+            {'_id': str(request.match_info.get('tid') or '')})
+        if not doc or not doc.get('media_data'):
+            return self._fail('No media for this template', 404)
+        try:
+            raw = base64.b64decode(doc['media_data'])
+        except Exception:
+            return self._fail('No media for this template', 404)
+        return web.Response(
+            body=raw, content_type=doc.get('media_type') or 'image/png',
+            headers={'Cache-Control': 'no-store'})
+
     async def schedule(self, request):
         if request.method == 'GET':
             return self._ok(schedules=await self.db.list_scheduled())
         body = await self._json(request)
         text = str(body.get('text') or '').strip()
         ai_prompt_early = str(body.get('ai_prompt') or '').strip()
+        template_id = str(body.get('template_id') or '').strip()[:64]
+        template_doc = None
+        if template_id:
+            template_doc = await self._templates_coll().find_one(
+                {'_id': template_id})
+            if not template_doc:
+                return self._fail('Template not found', 404)
+            if not text:
+                text = str(template_doc.get('text') or '').strip()
         if not text and not ai_prompt_early:
             return self._fail('Message text is required')
         try:
@@ -6167,8 +6317,18 @@ class DashboardServer:
             'hour': hour,
             'minute': minute,
             'date': run_date,
-            'kind': kind,
+            # Template schedules carry their own kind/media resolution in
+            # ScheduleService; plain schedules keep the submitted kind.
+            'kind': (str(template_doc.get('kind') or 'photo').casefold()
+                     if template_doc and template_doc.get('media_data')
+                     else kind),
+            'template_id': template_id,
+            'template_name': str(template_doc.get('name') or '')[:120]
+            if template_doc else '',
+            'template_kind': str(template_doc.get('kind') or '')
+            if template_doc else '',
             'media': str(body.get('media') or ''),
+            'media_file_id': str(body.get('media_file_id') or ''),
             'delete_after_seconds': delete_after,
             'timezone': zone_name,
             'notify_admin': bool(body.get('notify_admin')),
@@ -7034,6 +7194,12 @@ class DashboardServer:
             ('POST', '/api/broadcasts/stream', self.broadcasts_stream),
             ('POST', '/api/broadcasts/generate', self.broadcast_generate),
             ('POST', '/api/broadcasts/upload', self.broadcast_upload),
+            ('GET', '/api/broadcast-templates', self.broadcast_templates),
+            ('POST', '/api/broadcast-templates', self.broadcast_templates),
+            ('DELETE', '/api/broadcast-templates/{tid}',
+             self.broadcast_template_delete),
+            ('GET', '/api/broadcast-templates/{tid}/media',
+             self.broadcast_template_media),
             ('GET', '/api/schedule', self.schedule),
             ('POST', '/api/schedule', self.schedule),
             ('DELETE', '/api/schedule/{id}', self.schedule_delete),

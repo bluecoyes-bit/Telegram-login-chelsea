@@ -296,10 +296,19 @@ class ScheduleService:
     and ``media`` mirror broadcast media, ``delete_after_seconds`` schedules
     auto-deletion of the sent post, and ``notify_admin`` pings the operator
     chat after a run.
+
+    Template media: a schedule may carry ``template_id`` pointing at a saved
+    ``broadcast_templates`` document whose media bytes live in Mongo. Those
+    bytes are uploaded to Telegram once (`upload_file`), the returned
+    file_id is cached on the schedule entry (`media_file_id`), and every
+    later run reuses it. Uploads go through `_upload_media`, which tests
+    override; production uses the bot's own `send_*` method (Telegram
+    returns the file_id on the sent message), so this works for plain
+    Bot API objects as well.
     '''
 
     def __init__(self, db, groups, bot, admin_id=None, engine=None,
-                 web_search=None):
+                 web_search=None, templates_coll=None):
         self.db = db
         self.groups = groups
         self.bot = bot
@@ -307,6 +316,10 @@ class ScheduleService:
         self.engine = engine
         self.web_search = web_search
         self._task = None
+        # Optional Mongo collection holding broadcast template documents
+        # (see DashboardServer.broadcast_templates). When None, template
+        # entries simply send as plain text.
+        self._templates_coll = templates_coll
 
     def start(self):
         if self._task is None:
@@ -440,7 +453,21 @@ class ScheduleService:
         kind = str(entry.get('kind') or 'text').casefold()
         if kind not in MEDIA_METHODS:
             kind = 'text'
-        if kind != 'text' and not entry.get('media'):
+        # Resolve the media to send. Plain schedules carry a Telegram
+        # file_id in ``media``. Template schedules carry a template_id:
+        # reuse the cached file_id when present, otherwise upload the
+        # template's stored bytes once and cache the returned file_id on
+        # the entry so later runs never re-upload.
+        media_file_id = str(entry.get('media') or '')
+        template_id = str(entry.get('template_id') or '')
+        if template_id and self._templates_coll is not None:
+            if not media_file_id:
+                media_file_id = await self._template_media_file_id(entry)
+            if media_file_id:
+                kind = str(entry.get('template_kind') or kind).casefold()
+                if kind not in MEDIA_METHODS or kind == 'text':
+                    kind = 'text'
+        if kind != 'text' and not media_file_id:
             # A media schedule without media sends as plain text instead
             # of failing on every target.
             kind = 'text'
@@ -465,7 +492,7 @@ class ScheduleService:
                 if kind == 'text':
                     kwargs['text'] = text
                 else:
-                    kwargs[kind] = entry.get('media')
+                    kwargs[kind] = media_file_id
                     if text:
                         kwargs['caption'] = text[:1024]
                 message = await method(**kwargs)
@@ -490,6 +517,120 @@ class ScheduleService:
         if run_date:
             await self.db.save_scheduled({**entry, 'enabled': False})
         return entry_sent
+
+    async def _upload_media(self, kind: str, stream, filename: str = 'media',
+                            chat_id: int = 0) -> str | None:
+        '''Upload template media to Telegram once and return its file_id.
+
+        Uses the bot's ``upload_file`` when available (python-telegram-bot
+        bots expose it); otherwise falls back to sending the file to the
+        admin chat's private chat — no, to ``chat_id`` (the first target
+        group) via the matching send method and reading the file_id off
+        the sent message. Returns None when neither works, so callers can
+        degrade to text-only instead of failing every run.'''
+        bot = self.bot
+        if bot is None:
+            return None
+        upload = getattr(bot, 'upload_file', None)
+        if callable(upload):
+            try:
+                fresh = stream
+                if hasattr(stream, 'getvalue'):
+                    fresh = BytesIO(stream.getvalue())
+                    try:
+                        fresh.name = filename
+                    except Exception:
+                        pass
+                result = await upload(chat_id=int(chat_id), file=fresh)
+                file_id = getattr(result, 'file_id', None) or (
+                    result.get('file_id') if isinstance(result, dict) else None)
+                if file_id:
+                    return str(file_id)
+            except Exception:
+                logger.debug('Template media upload via upload_file failed',
+                             exc_info=True)
+        method_name = MEDIA_METHODS.get(kind)
+        if not method_name or kind == 'text':
+            return None
+        method = getattr(bot, method_name, None)
+        if not callable(method):
+            return None
+        try:
+            fresh = BytesIO(stream.getvalue()) if hasattr(stream, 'getvalue') \
+                else stream
+            try:
+                fresh.name = filename
+            except Exception:
+                pass
+            message = await method(chat_id=int(chat_id), **{kind: fresh})
+        except Exception:
+            logger.debug('Template media upload via send method failed',
+                         exc_info=True)
+            return None
+        media_obj = getattr(message, kind, None)
+        file_id = getattr(media_obj, 'file_id', None)
+        return str(file_id) if file_id else None
+
+    async def _template_media_file_id(self, entry: dict) -> str:
+        '''Upload the template's stored media once, cache the Telegram
+        file_id back onto the schedule entry, and return it ('' when the
+        template/media is missing or unuploadable).'''
+        template_id = str(entry.get('template_id') or '')
+        if not template_id or self._templates_coll is None:
+            return ''
+        try:
+            doc = await self._templates_coll.find_one({'_id': template_id})
+        except Exception:
+            logger.debug('Could not load broadcast template %s', template_id,
+                         exc_info=True)
+            return ''
+        if not doc or not doc.get('media_data'):
+            return ''
+        import base64 as _b64
+        try:
+            raw = _b64.b64decode(str(doc['media_data']))
+        except Exception:
+            return ''
+        if not raw:
+            return ''
+        kind = str(doc.get('kind') or entry.get('template_kind') or 'photo')
+        if kind not in MEDIA_METHODS or kind == 'text':
+            return ''
+        stream = BytesIO(raw)
+        try:
+            stream.name = str(doc.get('media_name') or 'template-media')
+        except Exception:
+            pass
+        # Upload to the first selected group (a real chat the bot can post
+        # to); fall back to any verified group, then the admin chat.
+        chat_id = 0
+        try:
+            groups = await self.groups.list_groups()
+            ids = {str(g.get('chat_id') or g.get('_id')): g for g in groups}
+            for gid in (entry.get('group_ids') or []):
+                if str(gid) in ids:
+                    chat_id = int(str(gid))
+                    break
+            if not chat_id:
+                for g in groups:
+                    if g.get('status') == 'verified':
+                        chat_id = int(str(g.get('chat_id') or g.get('_id')))
+                        break
+        except Exception:
+            chat_id = 0
+        if not chat_id and self.admin_id:
+            chat_id = int(self.admin_id)
+        file_id = await self._upload_media(
+            kind, stream, str(doc.get('media_name') or 'template-media'),
+            chat_id=chat_id)
+        if file_id:
+            try:
+                await self.db.save_scheduled({
+                    **entry, 'media': file_id, 'media_file_id': file_id})
+            except Exception:
+                logger.debug('Could not cache template file_id on schedule',
+                             exc_info=True)
+        return file_id or ''
 
 
 def new_schedule_id() -> str:

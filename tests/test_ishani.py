@@ -953,6 +953,113 @@ async def test_group_member_and_message_actions(api):
     assert denied.status == 400
 
 
+async def test_broadcast_templates_and_media_schedule(api, db):
+    '''Saved template CRUD (with staged media) + scheduling a template:
+    media uploads once, file_id cached, later runs reuse it.'''
+    import base64
+    from datetime import datetime
+
+    from sirchatalot.broadcasts import ScheduleService
+    from sirchatalot.groups import GroupStore
+
+    await api.post('/api/groups', json={'chat_id': '-100', 'title': 'A'})
+    await api.post('/api/groups', json={'chat_id': '-200', 'title': 'B'})
+
+    # empty template rejected
+    bad = await api.post('/api/broadcast-templates', json={'text': ''})
+    assert bad.status == 400
+
+    # text-only template
+    t1 = await (await api.post('/api/broadcast-templates', json={
+        'name': 'Morning text', 'text': 'Good morning!', 'kind': 'text'})).json()
+    assert t1['ok'] and t1['template']['has_media'] is False
+    assert t1['template']['name'] == 'Morning text'
+
+    # media template via staged broadcast upload token
+    raw = b'\x89PNG\r\n\x1a\n' + b'0' * 48
+    up = await (await api.post('/api/broadcasts/upload', json={
+        'filename': 'promo.png', 'content_type': 'image/png',
+        'data': 'data:image/png;base64,' + base64.b64encode(raw).decode()})).json()
+    assert up['ok'] and up['media_token']
+    t2 = await (await api.post('/api/broadcast-templates', json={
+        'name': 'Promo pic', 'text': 'Promo caption', 'kind': 'photo',
+        'media_token': up['media_token']})).json()
+    assert t2['ok'] and t2['template']['has_media'] is True
+    assert t2['template']['kind'] == 'photo'
+    tpl_id = t2['template']['id']
+
+    # list hides media bytes; media endpoint serves them back
+    listing = await (await api.get('/api/broadcast-templates')).json()
+    assert len(listing['templates']) == 2
+    assert all('media_data' not in t for t in listing['templates'])
+    media = await api.get(f'/api/broadcast-templates/{tpl_id}/media')
+    assert media.status == 200 and (await media.read()) == raw
+
+    # schedule the media template daily at 09:30 to the two groups
+    saved = await (await api.post('/api/schedule', json={
+        'hour': 9, 'minute': 30, 'template_id': tpl_id,
+        'group_ids': ['-100', '-200'], 'verified_only': False})).json()
+    entry = saved['schedule']
+    assert entry['template_id'] == tpl_id
+    assert entry['template_name'] == 'Promo pic'
+    assert entry['kind'] == 'photo' and entry['text'] == 'Promo caption'
+
+    class Photo:
+        file_id = 'cached-file-1'
+
+    class Bot:
+        def __init__(self):
+            self.photos = []
+            self.uploads = 0
+
+        async def upload_file(self, chat_id=0, file=None):
+            self.uploads += 1
+            return Photo()
+
+        async def send_photo(self, **kwargs):
+            self.photos.append(kwargs)
+            return type('M', (), {'message_id': 7})()
+
+    bot = Bot()
+    coll = db.collection('broadcast_templates')
+    service = ScheduleService(db, GroupStore(db), bot, admin_id=999,
+                              templates_coll=coll)
+    await service.tick(datetime(2026, 11, 26, 9, 30))
+    assert bot.uploads == 1
+    assert len(bot.photos) == 2
+    assert all(p['photo'] == 'cached-file-1' for p in bot.photos)
+    assert all(p['caption'] == 'Promo caption' for p in bot.photos)
+    # file_id cached on the schedule entry for reuse
+    cached = await db.list_scheduled()
+    mine = next(s for s in cached if s['id'] == entry['id'])
+    assert mine['media'] == 'cached-file-1'
+    assert mine['media_file_id'] == 'cached-file-1'
+    # second day run reuses the cache, no re-upload
+    await service.tick(datetime(2026, 11, 27, 9, 30))
+    assert bot.uploads == 1
+    assert len(bot.photos) == 4
+
+    # unknown template id is rejected
+    bad2 = await api.post('/api/schedule', json={
+        'hour': 10, 'minute': 0, 'template_id': 'nope1234'})
+    assert bad2.status == 404
+
+    # update keeps media when none sent; clear_media drops it
+    upd = await (await api.post('/api/broadcast-templates', json={
+        'id': tpl_id, 'name': 'Promo pic 2', 'text': 'New caption',
+        'kind': 'photo'})).json()
+    assert upd['template']['name'] == 'Promo pic 2'
+    assert upd['template']['has_media'] is True
+    upd2 = await (await api.post('/api/broadcast-templates', json={
+        'id': tpl_id, 'text': 'Text only now', 'clear_media': True})).json()
+    assert upd2['template']['has_media'] is False
+    assert upd2['template']['kind'] == 'text'
+
+    gone = await (await api.delete(
+        f'/api/broadcast-templates/{tpl_id}')).json()
+    assert gone['deleted'] is True
+
+
 async def test_schedule_one_time_media_notify_and_autodelete(api, db):
     await api.post('/api/groups', json={'chat_id': '-100', 'title': 'A'})
     bad = await api.post('/api/schedule', json={
@@ -2123,6 +2230,10 @@ def test_dashboard_broadcast_is_overlay_not_composer_card():
     assert 'id="bcText"' in overlay
     # Media sits above the message textarea in the overlay's left column
     assert overlay.index('id="bcMediaBox"') < overlay.index('id="bcText"')
+    # Broadcast hub: Add as Template button under the textarea
+    assert 'Add as Template' in overlay
+    assert 'data-act="bc-save-template"' in overlay
+    assert 'id="bcTemplateName"' in overlay
     # AI-brief/generation block deleted from the overlay entirely
     for gone in ('id="aiTopic"', 'data-act="bc-gen"', 'data-act="use-last"',
                  'generateDraft', 'aiImageNote'):
@@ -2130,6 +2241,25 @@ def test_dashboard_broadcast_is_overlay_not_composer_card():
     assert 'id="bcPicks"' in overlay
     # Use in broadcast (fillComposer) opens the overlay
     assert 'openBroadcast();' in html[html.index('function fillComposer'):html.index('async function generatePromptPatch')]
+
+
+def test_dashboard_broadcast_hub_tabs_and_templates():
+    '''Broadcast page has a top tab switch (Broadcast / Saved Templates /
+    Automation); Automation moved out of the sidebar into the hub, and
+    templates can be scheduled from Automation.'''
+    with open('web/dashboard.html', 'r', encoding='utf-8') as f:
+        html = f.read()
+    for marker in ('bcHubTabsHtml', 'bc-hub-tabs', "data-act=\"bc-hub\"",
+                   'Saved Templates', 'renderBroadcastTemplates',
+                   '/api/broadcast-templates', 'saveCurrentAsTemplate',
+                   'useBroadcastTemplate', 'renderScheduleFromTemplate',
+                   'id="schTemplate"', 'template_id', 'loadTemplates'):
+        assert marker in html, marker
+    # Automation is no longer a sidebar nav item (tab inside Broadcast hub)
+    assert 'data-nav="automation"' not in html
+    assert 'data-nav="broadcast"' in html
+    # old #automation deep links land on the hub's Automation tab
+    assert "if(key==='automation')state.bcHubTab='automation'" in html
 
 
 def test_settings_media_storage_ui():

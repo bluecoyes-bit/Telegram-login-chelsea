@@ -561,6 +561,20 @@ box-shadow:inset 0 1px 0 rgba(255,255,255,.24),0 24px 50px -18px rgba(0,0,0,.75)
 .tabs button{border:0;background:transparent;color:var(--muted);padding:7px 13px;border-radius:9px;font-size:11.5px;font-weight:700;display:flex;align-items:center;gap:6px;transition:.18s}
 .tabs button.on{background:rgba(139,92,246,.22);color:#fff}
 .tabs button b{font-size:9.5px;background:rgba(255,255,255,.1);padding:1px 6px;border-radius:99px}
+.bc-hub-tabs{width:100%;margin-bottom:14px}
+.bc-hub-tabs button{flex:1;justify-content:center}
+.bc-hub-tabs button.on{background:linear-gradient(135deg,rgba(139,92,246,.34),rgba(244,114,182,.22));color:#fff}
+.bct-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px}
+.bct-card{border:1px solid var(--line);border-radius:16px;background:rgba(255,255,255,.028);overflow:hidden;display:flex;flex-direction:column}
+.bct-card:hover{border-color:rgba(139,92,246,.35)}
+.bct-thumb{height:130px;background:rgba(3,6,14,.5);display:grid;place-items:center;color:var(--muted2);overflow:hidden}
+.bct-thumb img{width:100%;height:100%;object-fit:cover}
+.bct-body{padding:12px 13px;display:flex;flex-direction:column;gap:7px;flex:1}
+.bct-body b{font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bct-body p{font-size:11px;color:var(--muted);white-space:pre-line;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden;margin:0}
+.bct-acts{display:flex;gap:6px;flex-wrap:wrap;margin-top:auto}
+.tpl-name-wrap{display:flex;gap:6px;align-items:center;margin-bottom:8px}
+.tpl-name-wrap input{flex:1;min-width:0}
 /* ---------- drawer ---------- */
 .backdrop{position:fixed;inset:0;z-index:80;background:rgba(2,5,12,.62);backdrop-filter:blur(5px);opacity:0;pointer-events:none;transition:.28s}
 .backdrop.on{opacity:1;pointer-events:auto}
@@ -1037,7 +1051,6 @@ body{overflow:hidden}
     <button data-nav="behaviour"><span class="ico"><svg class="i"><use href="#i-bot"/></svg></span>Behaviour</button>
     <div class="nav-label" style="padding-top:12px">Operate</div>
     <button data-nav="broadcast"><span class="ico"><svg class="i"><use href="#i-send"/></svg></span>Broadcast</button>
-    <button data-nav="automation"><span class="ico"><svg class="i"><use href="#i-calendar"/></svg></span>Automation</button>
     <button data-nav="settings"><span class="ico"><svg class="i"><use href="#i-settings"/></svg></span>Settings</button>
   </nav>
   <div class="side-foot">
@@ -1086,13 +1099,14 @@ function showLoading(){/* noop */}
 let toastTimer=null;
 /* ---------- state ---------- */
 const state={
-  users:[],groups:[],defaults:{},broadcasts:[],schedules:[],status:null,stats:null,
+  users:[],groups:[],defaults:{},broadcasts:[],schedules:[],templates:[],status:null,stats:null,
   telegram:null,models:null,persona:null,behaviour:null,chat:[],chatLoaded:false,
   sendingChat:false,replyTo:null,section:'overview',audienceTab:'users',
   userChatId:null,userChatMsgs:[],userChatName:'',userReplyTo:null,
   showRemovedGroups:false,groupSyncing:false,openGroupId:null,
   chatSessionId:'main',chatSessions:[],sessionsOpen:false,userPanelOpen:false,
   toolsOpen:false,toolToggles:null,userToolsOpen:false,userToolToggles:null,
+  bcHubTab:'broadcast',
   bc:{tab:'groups',groups:new Set(),users:new Set(),allUsers:false,media:null,aiToken:'',schedule:false,time:'09:00',date:'',busy:false,lastAttempt:null,lastFailed:[]},
   aiPlan:null,schGroups:new Set(),promptDraft:'',
   imgGenerating:false,imgJobId:null,imgPollTimer:null,imgPollFails:0,imgRetryMode:'',imgJobStarted:0,imgLastPrompt:'',invStatusTimer:null,settingsLiveTimer:null,
@@ -1105,15 +1119,14 @@ const SECTIONS={
   studio:{title:'AI Studio',sub:'Chat with the AI, polish the message, then broadcast it to groups and users with media.',render:renderStudio},
   images:{title:'Images',sub:'Generate images locally with InvokeAI, then send them straight into a broadcast.',render:renderImages},
   campaigns:{title:'Campaign Studio',sub:'One idea in — AI writes the promo text, designs the visual prompt, generates the image and compiles a ready-to-approve campaign.',render:renderCampaigns},
-  broadcast:{title:'Broadcast',sub:'Send announcements to groups and users — message, media, recipients and scheduling in one place.',render:renderBroadcast},
+  broadcast:{title:'Broadcast',sub:'Compose, save templates and automate posts — all in one place.',render:renderBroadcast},
   quick:{title:'Quick Replies',sub:'Instant, human-like answers for questions people keep asking — approve once, never repeat yourself word-for-word.',render:renderQuickReplies},
   audience:{title:'Audience',sub:'Everyone the bot knows and every group it operates — manage both from here.',render:renderAudience},
   knowledge:{title:'Knowledge',sub:'Documents and notes the AI retrieves while answering — shared with every user.',render:renderKnowledge},
   behaviour:{title:'Behaviour',sub:'One place for personality, reply style and learning — less clutter, more control.',render:renderBehaviour},
-  automation:{title:'Automation',sub:'Scheduled posts, AI group actions and delivery history.',render:renderAutomation},
   settings:{title:'Settings',sub:'Bot connection, admins, models and system health.',render:renderSettings}
 };
-const ALIAS={users:'audience',groups:'audience',ai:'studio',scheduler:'automation',moderation:'automation',chat:'studio',home:'overview',rag:'knowledge',files:'knowledge',docs:'knowledge',documents:'knowledge',training:'knowledge',campaign:'campaigns',promo:'campaigns',quickreplies:'quick',canned:'quick'};
+const ALIAS={users:'audience',groups:'audience',ai:'studio',scheduler:'broadcast',automation:'broadcast',moderation:'broadcast',chat:'studio',home:'overview',rag:'knowledge',files:'knowledge',docs:'knowledge',documents:'knowledge',training:'knowledge',campaign:'campaigns',promo:'campaigns',quickreplies:'quick',canned:'quick'};
 const DAY=864e5;
 function activitySeries(days=7){
   const now=Date.now(), out=Array(days).fill(0);
@@ -1141,7 +1154,7 @@ async function loadCore(){
   const results=await Promise.allSettled([
     api('/api/status'),api('/api/users'),api('/api/groups'),api('/api/broadcasts'),
     api('/api/schedule'),api('/api/telegram'),api('/api/models'),api('/api/persona'),
-    api('/api/behaviour'),api('/api/statistics')
+    api('/api/behaviour'),api('/api/statistics'),api('/api/broadcast-templates')
   ]);
   const val=(i,key,fallback)=>{const r=results[i];return r.status==='fulfilled'?(r.value[key]??fallback):fallback};
   state.status=results[0].status==='fulfilled'?results[0].value:null;
@@ -1158,6 +1171,7 @@ async function loadCore(){
   state.persona=results[7].status==='fulfilled'?results[7].value:null;
   state.behaviour=results[8].status==='fulfilled'?results[8].value:null;
   state.stats=results[9].status==='fulfilled'?results[9].value:null;
+  state.templates=val(10,'templates',[]);
   // No recipient is pre-selected in the broadcast composer; the
   // operator picks groups/users explicitly each session.
   const live=new Set(activeGroups().map(g=>String(g.chat_id)));
@@ -1202,6 +1216,7 @@ function syncNavFade(){
 function route(){
   let key=(location.hash||'#overview').slice(1).split('?')[0]||'overview';
   if(key==='users'||key==='groups')state.audienceTab=key;
+  if(key==='automation')state.bcHubTab='automation';
   key=ALIAS[key]||key;
   if(!SECTIONS[key])key='overview';
   state.section=key;
@@ -1415,6 +1430,10 @@ async function renderStudio(){
               <textarea id="bcText" rows="6" placeholder="Write the announcement, or use 'Use in broadcast' on a chat reply…" oninput="onBcText()"></textarea>
               <div class="char-count" id="bcCount">0 / 4096</div>
             </div>
+            <div class="comp-section tpl-name-wrap">
+              <input id="bcTemplateName" placeholder="Template name (optional)" maxlength="120">
+              <button class="btn sm ghost" data-act="bc-save-template" title="Save this text + media as a reusable template">${icon('i-check')}Add as Template</button>
+            </div>
           </div>
           <div>
             <div class="comp-section">
@@ -1471,10 +1490,20 @@ async function renderStudio(){
   loadSessions();loadToolToggles();
 }
 async function renderBroadcast(){
-  /* Broadcast as its own sidebar section: reuse the exact composer
-     markup/state from the AI Studio overlay by rendering the studio
-     once, then moving its composer card into the page (no duplicated
-     markup to drift apart). The overlay in AI Studio keeps working. */
+  /* Broadcast hub (sidebar section): a top tab switch — Broadcast /
+     Saved Templates / Automation. The Broadcast tab reuses the exact
+     composer markup/state from the AI Studio overlay by rendering the
+     studio once, then moving its composer card into the page (no
+     duplicated markup to drift apart). The overlay in AI Studio keeps
+     working. Template/Automation tabs are dedicated renderers. */
+  const tab=state.bcHubTab||'broadcast';
+  if(tab==='templates')return renderBroadcastTemplates();
+  if(tab==='automation'){
+    await renderAutomation();
+    const view=$('#view');
+    if(view){view.innerHTML=bcHubTabsHtml()+view.innerHTML;}
+    return;
+  }
   await renderStudio();
   const modal=document.querySelector('#bcOverlay .bc-modal');
   const view=$('#view');
@@ -1482,11 +1511,103 @@ async function renderBroadcast(){
   modal.querySelector('[data-act="broadcast-close"]')?.remove();
   const page=document.createElement('div');
   page.className='bc-page';
+  page.innerHTML=bcHubTabsHtml();
   page.appendChild(modal);
   view.innerHTML='';
   view.appendChild(page);
   applyBcFormDom();
   renderMedia();renderBcPicks();updateWho();onBcText();
+}
+function bcHubTabsHtml(){
+  const t=state.bcHubTab||'broadcast';
+  return `<div class="tabs bc-hub-tabs">
+    <button data-act="bc-hub" data-tab="broadcast" class="${t==='broadcast'?'on':''}">${icon('i-send')}Broadcast</button>
+    <button data-act="bc-hub" data-tab="templates" class="${t==='templates'?'on':''}">${icon('i-check')}Saved Templates <b>${state.templates.length}</b></button>
+    <button data-act="bc-hub" data-tab="automation" class="${t==='automation'?'on':''}">${icon('i-calendar')}Automation <b>${state.schedules.filter(x=>x.enabled).length}</b></button>
+  </div>`;
+}
+async function loadTemplates(){
+  try{const d=await api('/api/broadcast-templates');state.templates=d.templates||[];}catch(e){toast(e.message,true)}
+  return state.templates;
+}
+async function saveCurrentAsTemplate(el){
+  const text=($('#bcText')?.value||'').trim();
+  const media=state.bc.media,aiToken=state.bc.aiToken;
+  if(!text&&!media&&!aiToken)return toast('Write a message or attach media first',true);
+  const name=($('#bcTemplateName')?.value||'').trim();
+  if(el){el.disabled=true;const old=el.innerHTML;el.innerHTML='Saving…';el.dataset.old=old;}
+  try{
+    const body={name,text,kind:media?media.kind:(aiToken?'photo':'text')};
+    if(media?.token)body.media_token=media.token;
+    else if(aiToken)body.image_token=aiToken;
+    const d=await post('/api/broadcast-templates',body);
+    if(d.template)state.templates.unshift(d.template);
+    toast('Template saved — find it in Saved Templates');
+    state.bcHubTab='templates';
+    await renderBroadcast();
+  }catch(e){toast(e.message,true)}
+  finally{if(el){el.disabled=false;el.innerHTML=el.dataset.old||el.innerHTML;}}
+}
+async function deleteBroadcastTemplate(id){
+  if(!confirm('Delete this template permanently?'))return;
+  try{await del('/api/broadcast-templates/'+encodeURIComponent(id));await loadTemplates();toast('Template deleted');return renderBroadcastTemplates();}
+  catch(e){toast(e.message,true)}
+}
+async function useBroadcastTemplate(id){
+  const t=(state.templates||[]).find(x=>x.id===id);
+  if(!t)return toast('Template not found',true);
+  state.bcHubTab='broadcast';
+  if(state.section!=='broadcast'){location.hash='broadcast';await new Promise(r=>setTimeout(r,80));}
+  await renderBroadcast();
+  if($('#bcText'))$('#bcText').value=t.text||'';
+  if($('#bcTemplateName'))$('#bcTemplateName').value=t.name||'';
+  onBcText();
+  if(t.has_media){
+    try{
+      const res=await fetch(`/api/broadcast-templates/${encodeURIComponent(t.id)}/media`);
+      if(!res.ok)throw new Error('Template media could not be loaded');
+      const blob=await res.blob();
+      const r=await post('/api/broadcasts/upload',{filename:t.media_name||'template-media',content_type:t.media_type||blob.type||'',kind:t.kind==='video'?'video':'',data:await fileData(blob)});
+      if(state.bc.media?.url)URL.revokeObjectURL(state.bc.media.url);
+      state.bc.media={...r,token:r.media_token,url:blob.type.startsWith('image/')?URL.createObjectURL(blob):''};
+      state.bc.aiToken='';
+    }catch(e){toast(e.message,true)}
+  }else{
+    clearBcMedia();
+  }
+  renderMedia();updateWho();
+  window.scrollTo({top:0,behavior:'smooth'});
+  toast('Template loaded in the composer');
+}
+function renderScheduleFromTemplate(tplId){
+  state.bcHubTab='automation';
+  location.hash='broadcast';
+  renderBroadcast().then(()=>{
+    const sel=$('#schTemplate');
+    if(sel)sel.value=tplId;
+    const box=$('#schTemplateBox');
+    if(box)box.scrollIntoView({behavior:'smooth',block:'center'});
+    const t=$('#schTime');if(t)t.focus();
+  });
+}
+async function renderBroadcastTemplates(){
+  await loadTemplates();
+  const cards=state.templates.map(t=>{
+    const media=t.has_media?`<div class="bct-thumb">${String(t.media_type||'').startsWith('image/')?`<img src="/api/broadcast-templates/${esc(t.id)}/media" alt="">`:`<span>${esc(t.kind)} · ${esc(t.media_name||'media')}</span>`}</div>`:`<div class="bct-thumb">${icon('i-send')}</div>`;
+    return `<div class="bct-card">${media}<div class="bct-body">
+      <b title="${esc(t.name)}">${esc(t.name||'Untitled template')}</b>
+      <p>${esc(t.text||'(media only)')}</p>
+      <span class="hint">${esc(t.kind)}${t.has_media?' · '+esc(t.media_name||'media'):''} · ${esc(fmtTime(t.updated_at))}</span>
+      <div class="bct-acts">
+        <button class="mini" data-act="bct-use" data-id="${esc(t.id)}">Use in broadcast</button>
+        <button class="mini" data-act="bct-schedule" data-id="${esc(t.id)}">Schedule</button>
+        <button class="mini danger" data-act="bct-delete" data-id="${esc(t.id)}">Delete</button>
+      </div>
+    </div></div>`;
+  }).join('');
+  $('#view').innerHTML=bcHubTabsHtml()+`<section class="card"><div class="card-h"><div class="ci" style="background:rgba(244,114,182,.12);color:#f9a8d4;border-color:rgba(244,114,182,.18)">${icon('i-check')}</div><div><h2>Saved Templates</h2><p>Reusable posts — text${state.templates.some(t=>t.has_media)?' + media':''}. Save from Broadcast with “Add as Template”.</p></div><div class="right"><span class="badge violet">${state.templates.length} saved</span></div></div>
+  ${cards?`<div class="bct-grid">${cards}</div>`:`<div class="empty">No templates yet — open <b>Broadcast</b>, write a post (media optional), then click <b>Add as Template</b>.</div>`}
+  </section>`;
 }
 /* ---------- Images (local InvokeAI) ---------- */
 function syncImgStatus(s){
@@ -4085,6 +4206,7 @@ async function renderAutomation(){
       <div id="scheduleList" class="stack" style="gap:7px;max-height:280px;overflow-y:auto"><div class="loading">Loading…</div></div>
       <div class="divider"></div>
       <div class="comp-title">New schedule</div>
+      <div class="field" id="schTemplateBox"><label>From saved template (optional)</label><select id="schTemplate"><option value="">Custom message below</option>${(state.templates||[]).map(t=>`<option value="${esc(t.id)}">${esc(t.name)}${t.has_media?' · media':''}</option>`).join('')}</select><div class="hint" style="margin-top:5px">Schedules the template's text + media (media uploads once, then reuses its Telegram file). A template with no media sends its text.</div></div>
       <div class="field"><label>Message</label><textarea id="schText" rows="2" placeholder="What should be posted?"></textarea></div>
       <div class="field"><label>Or AI topic (writes it at send time)</label><input id="schAi" placeholder="e.g. Monday motivation for the fitness group"></div>
       <div class="f2"><div class="field"><label>Time</label><input type="time" id="schTime" value="09:00"></div><div class="field"><label>Date (blank = daily)</label><input type="date" id="schDate"></div></div>
@@ -4111,8 +4233,8 @@ function renderSchedules(){
   const box=$('#scheduleList');if(!box)return;
   box.innerHTML=state.schedules.length?state.schedules.map(s=>`<div class="sched">
     <div class="time"><b>${String(s.hour).padStart(2,'0')}:${String(s.minute||0).padStart(2,'0')}</b><small>${s.date?esc(s.date.slice(5)):'daily'}</small></div>
-    <div class="grow"><b class="tt">${esc((s.ai_prompt?('AI: '+s.ai_prompt):s.text)||'No text').slice(0,150)}</b>
-      <div class="meta">${s.enabled?'<span class="badge lime">on</span>':'<span class="badge red">off</span>'} ${s.ai_prompt?'<span class="badge violet">AI writes</span>':''} ${(s.group_ids||[]).length?s.group_ids.length+' group(s)':'verified groups'}</div>
+    <div class="grow"><b class="tt">${esc(s.template_name?('Template: '+s.template_name):(s.ai_prompt?('AI: '+s.ai_prompt):s.text)||'No text')}</b>
+      <div class="meta">${s.enabled?'<span class="badge lime">on</span>':'<span class="badge red">off</span>'} ${s.template_id?'<span class="badge violet">template</span>':''} ${s.ai_prompt?'<span class="badge violet">AI writes</span>':''} ${(s.group_ids||[]).length?s.group_ids.length+' group(s)':'verified groups'}</div>
     </div>
     <div class="row" style="gap:3px;flex:none"><button class="mini" data-act="schedule-toggle" data-id="${esc(s.id)}" data-on="${s.enabled?'0':'1'}">${s.enabled?'Disable':'Enable'}</button><button class="mini" data-act="schedule-del" data-id="${esc(s.id)}">✕</button></div>
   </div>`).join(''):'<div class="empty">No scheduled posts yet</div>';
@@ -4131,15 +4253,18 @@ function renderBroadcastHistory(){
   requestAnimationFrame(()=>$$('#broadcastHistory .bar-fill').forEach(el=>el.style.width=el.dataset.w+'%'));
 }
 async function addSchedule(){
+  const tplId=($('#schTemplate')?.value||'').trim();
   const text=($('#schText')?.value||'').trim(),ai=($('#schAi')?.value||'').trim();
-  if(!text&&!ai){toast('Write a message or an AI topic',true);return}
+  if(!tplId&&!text&&!ai){toast('Pick a template, write a message or an AI topic',true);return}
   const time=($('#schTime')?.value||'09:00').split(':'),hour=Number(time[0]),minute=Number(time[1]||0);
   if(!Number.isFinite(hour)){toast('Choose a valid time',true);return}
   const groups=$$('[data-sch-group]').filter(x=>x.checked).map(x=>x.dataset.schGroup);
   try{
-    await post('/api/schedule',{hour,minute,date:$('#schDate')?.value||'',text,ai_prompt:ai,group_ids:groups,verified_only:!groups.length,notify_admin:$('#schNotify')?.checked,kind:'text'});
+    const body={hour,minute,date:$('#schDate')?.value||'',text,ai_prompt:ai,group_ids:groups,verified_only:!groups.length,notify_admin:$('#schNotify')?.checked,kind:'text'};
+    if(tplId)body.template_id=tplId;
+    await post('/api/schedule',body);
     const d=await api('/api/schedule');state.schedules=d.schedules||[];
-    if($('#schText'))$('#schText').value='';if($('#schAi'))$('#schAi').value='';saveSchDraft();
+    if($('#schText'))$('#schText').value='';if($('#schAi'))$('#schAi').value='';if($('#schTemplate'))$('#schTemplate').value='';saveSchDraft();
     renderSchedules();toast('Schedule added');
   }catch(e){toast(e.message,true)}
 }
@@ -4357,6 +4482,11 @@ async function handleAction(act,el){
     }
     case 'broadcast-open':openBroadcast();return;
     case 'broadcast-close':closeBroadcast();return;
+    case 'bc-hub':state.bcHubTab=el.dataset.tab||'broadcast';return renderBroadcast();
+    case 'bc-save-template':return saveCurrentAsTemplate(el);
+    case 'bct-use':return useBroadcastTemplate(el.dataset.id);
+    case 'bct-schedule':return renderScheduleFromTemplate(el.dataset.id);
+    case 'bct-delete':return deleteBroadcastTemplate(el.dataset.id);
     case 'sessions-close':state.sessionsOpen=false;renderSessionsPanel();return;
     case 'session-new':return createSession('blank');
     case 'session-template':return createSession(el.dataset.template||'blank');
