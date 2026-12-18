@@ -3167,6 +3167,14 @@ async def test_apply_overrides_restores_feature_toggles(db):
     assert cfg2.files is None
 
 
+def test_campaign_strip_urls_keeps_only_operator_links():
+    from sirchatalot.dashboard import DashboardServer
+    text = 'Join now 🚀 https://example.com/x and visit www.foo.com today.'
+    cleaned = DashboardServer._campaign_strip_urls(text)
+    assert 'http' not in cleaned and 'www.' not in cleaned
+    assert 'Join now 🚀' in cleaned and 'today.' in cleaned
+
+
 def test_campaign_language_phrase_defaults_to_simple_english():
     from sirchatalot.dashboard import DashboardServer
     vague = 'Hindi, English, or Hinglish or indian regional language'

@@ -2586,6 +2586,21 @@ class DashboardServer:
                 break
         return links
 
+    _CAMPAIGN_URL_RE = re.compile(r'(?:https?://|www\.)\S+', re.IGNORECASE)
+
+    @staticmethod
+    def _campaign_strip_urls(value) -> str:
+        '''Remove any URLs the model wrote; links come only from the
+        operator-provided links block.'''
+        text = DashboardServer._campaign_str(value)
+        if not text:
+            return ''
+        text = DashboardServer._CAMPAIGN_URL_RE.sub('', text)
+        text = re.sub(r'[ \t]{2,}', ' ', text)
+        text = re.sub(r'[ \t]+([,.;:!?])', r'\1', text)
+        text = re.sub(r'[ \t]+$', '', text, flags=re.MULTILINE)
+        return text.strip()
+
     @staticmethod
     def _campaign_language_phrase(persona_language: str) -> str:
         '''Campaign copy defaults to simple everyday English. A specific
@@ -2974,9 +2989,11 @@ class DashboardServer:
                 '(under 18 words each), everyday words a 12-year-old can '
                 'read, no jargon and no corporate buzzwords. Make the motive '
                 'obvious in the first line — what this is, who it is for and '
-                'what the reader gets. Add 3–6 relevant emojis naturally to '
-                'the headline, copy or CTA. Never write hashtags and never '
-                'write URLs; the exact links are appended automatically.',
+                'what the reader gets. Add 3–6 relevant emojis naturally: '
+                'at least one in the headline, one in the copy body and one '
+                'in the CTA. Never write hashtags and never write URLs or '
+                'domain names in any field; the exact links are appended '
+                'automatically.',
                 f'User request: {prompt}{extra}\nBrief: {json.dumps(brief)}\n\n'
                 f'{facts_block}{links_block}\n\nReturn JSON keys: headline '
                 '(short, punchy, may include one emoji), copy (2–4 short '
@@ -2985,10 +3002,12 @@ class DashboardServer:
                 'action, may include an emoji). Do not return hashtags.',
                 max_tokens=2000)
             return {
-                'headline': self._campaign_str(data.get('headline')),
-                'copy': self._campaign_str(data.get('copy')),
-                'benefits': self._campaign_str_list(data.get('benefits')),
-                'cta': self._campaign_str(data.get('cta')),
+                'headline': self._campaign_strip_urls(data.get('headline')),
+                'copy': self._campaign_strip_urls(data.get('copy')),
+                'benefits': [self._campaign_strip_urls(b) for b in
+                             self._campaign_str_list(data.get('benefits'))
+                             if self._campaign_strip_urls(b)],
+                'cta': self._campaign_strip_urls(data.get('cta')),
             }
 
         if phase == 'visual':
