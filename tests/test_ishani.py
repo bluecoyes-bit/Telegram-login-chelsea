@@ -2850,8 +2850,7 @@ def _campaign_fake_llm(counters=None, fail_text_once=False):
             return json.dumps({'headline': 'Your Calmest Morning Yet',
                                'copy': 'Join our morning yoga batch today.',
                                'benefits': ['First week free', 'Small groups'],
-                               'cta': 'Book your free trial today',
-                               'hashtags': '#yoga #morning'})
+                               'cta': 'Book your free trial today'})
         if 'visual creative director' in system:
             counters['visual'] = counters.get('visual', 0) + 1
             return json.dumps({
@@ -2913,7 +2912,9 @@ async def test_campaign_pipeline_end_to_end_and_approval(db):
     server, counters = await _campaign_stub_server(db)
     async with TestClient(TestServer(server._app())) as http:
         created = await http.post('/api/campaigns', json={
-            'prompt': 'Promote our morning yoga batch'})
+            'prompt': 'Promote our morning yoga batch',
+            'links': 'Join group | https://t.me/yogabatch\n'
+                     'Website | yoga.example.com'})
         body = await created.json()
         assert created.status == 200
         cid = body['campaign']['id']
@@ -2930,13 +2931,21 @@ async def test_campaign_pipeline_end_to_end_and_approval(db):
         assert final['headline'] == 'Your Calmest Morning Yet'
         assert final['cta'] == 'Book your free trial today'
         assert final['width'] == 768 and final['height'] == 1024
+        assert final['links'] == [
+            {'label': 'Join group', 'url': 'https://t.me/yogabatch'},
+            {'label': 'Website', 'url': 'https://yoga.example.com'}]
+        assert 'hashtags' not in final
+        assert any('https://t.me/yogabatch' in u for u in counters['users'])
         assert camp['image_url'].startswith('/api/images/file/')
         image_id = final['image_id']
 
-        # Edit text only — image must not change.
+        # Edit text + links only — image must not change.
         edited = await (await http.post(f'/api/campaigns/{cid}', json={
-            'headline': 'Edited Headline'})).json()
+            'headline': 'Edited Headline',
+            'links': 'New link | https://t.me/newinner'})).json()
         assert edited['campaign']['final']['headline'] == 'Edited Headline'
+        assert edited['campaign']['final']['links'] == [
+            {'label': 'New link', 'url': 'https://t.me/newinner'}]
         assert edited['campaign']['final']['image_id'] == image_id
 
         # Regenerate image only — text must not change.
@@ -3068,6 +3077,8 @@ async def test_campaign_filters_placeholders_and_grounds_every_phase_with_rag(db
         assert all(placeholder not in u for u in prompts)
     assert any('Real configured fact' in u for u in prompts)
     assert sum('The studio opens at 6 AM daily.' in u for u in prompts) >= 4
+    assert any('everyday words' in s for s in counters['systems'])
+    assert any('emoji' in s for s in counters['systems'])
 
 
 async def test_campaign_text_without_facts_warns_model(db):
@@ -3094,8 +3105,7 @@ async def test_campaign_text_without_facts_warns_model(db):
                                'external_facts': [], 'notes': ''})
         if 'copywriter' in system:
             return json.dumps({'headline': 'H', 'copy': 'C',
-                               'benefits': ['B'], 'cta': 'A',
-                               'hashtags': '#x'})
+                               'benefits': ['B'], 'cta': 'A'})
         return json.dumps({'image_prompt': 'p', 'aspect_ratio': '1024x1024'})
 
     server._campaign_chat_text = fake_chat
@@ -3142,8 +3152,12 @@ def test_dashboard_campaign_ui_present():
                    'camp-use-btn', 'data-act="camp-use-broadcast"',
                    'useCampaignInBroadcast', 'campBroadcastText',
                    'previewCampSaved', 'CAMP_PHASES',
-                   'Understanding Request', 'Final Compilation'):
+                   'Understanding Request', 'Final Compilation',
+                   'id="campLinks"', 'id="campLinksEdit"', 'campLinksText',
+                   '🔗'):
         assert marker in html, marker
+    assert 'Hashtags' not in html
+    assert 'campHashtags' not in html
 
 
 async def test_dashboard_model_test_connection(api, db):

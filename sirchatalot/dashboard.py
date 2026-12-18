@@ -2355,10 +2355,15 @@ class DashboardServer:
         if not doc:
             return {}
         final = dict(doc.get('final') or {})
+        final.pop('hashtags', None)
+        links = self._campaign_parse_links(
+            final.get('links') if 'links' in final else doc.get('links'))
+        final['links'] = links
         view = {
             'id': str(doc.get('_id')),
             'prompt': doc.get('prompt') or '',
             'instructions': doc.get('instructions') or '',
+            'links': links,
             'status': doc.get('status') or 'draft',
             'final': final,
             'image_url': self._campaign_image_url(str(doc.get('_id')), final),
@@ -2386,6 +2391,9 @@ class DashboardServer:
             view['phases'][name] = entry
         if view['approved_snapshot']:
             snap = dict(view['approved_snapshot'])
+            snap.pop('hashtags', None)
+            snap['links'] = self._campaign_parse_links(
+                snap.get('links') if 'links' in snap else links)
             snap['image_url'] = snap.get('image_url') or \
                 self._campaign_image_url(str(doc.get('_id')), snap)
             view['approved_snapshot'] = snap
@@ -2526,6 +2534,66 @@ class DashboardServer:
         else:
             items = []
         return [i for i in items if i]
+
+    @staticmethod
+    def _campaign_parse_links(value, limit: int = 12) -> list:
+        '''Parse operator links (one per line as "Label | URL", or a list of
+        {label, url}) into validated entries. Labels carry the relation shown
+        in the post; URLs are never invented by the model.'''
+        if isinstance(value, str):
+            entries = [line.strip() for line in value.splitlines()
+                       if line.strip()]
+        elif isinstance(value, list):
+            entries = value
+        else:
+            entries = []
+        links, seen = [], set()
+        for entry in entries:
+            if isinstance(entry, dict):
+                label = str(entry.get('label') or '').strip()
+                url = str(entry.get('url') or '').strip()
+            else:
+                line = str(entry or '').strip()
+                if not line:
+                    continue
+                label, url = '', line
+                if '|' in line:
+                    label, url = line.split('|', 1)
+                else:
+                    match = re.search(r'https?://\S+', line, re.IGNORECASE)
+                    if match:
+                        url = match.group(0)
+                        label = line[:match.start()]
+            label = str(label or '').strip(' -–—:|•\t')[:80]
+            url = str(url or '').strip().rstrip(').,;')
+            if not url:
+                continue
+            if not re.match(r'^[a-z][a-z0-9+.-]*://', url, re.IGNORECASE):
+                # Accept a bare domain/path (e.g. t.me/group) and make it safe.
+                if re.match(r'^[\w.-]+\.[a-z]{2,}(?:[/?#]\S*)?$', url,
+                            re.IGNORECASE):
+                    url = 'https://' + url
+                else:
+                    continue
+            if not re.match(r'^https?://[^\s<>"\']+$', url, re.IGNORECASE):
+                continue
+            key = url.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            links.append({'label': label, 'url': url[:500]})
+            if len(links) >= limit:
+                break
+        return links
+
+    @staticmethod
+    def _campaign_links_block(links: list) -> str:
+        if not links:
+            return ''
+        return ('\nLinks the user wants included in the post (use these exact '
+                'URLs; do not invent or change links):\n' +
+                '\n'.join(f"- {link.get('label') or 'Link'}: {link['url']}"
+                          for link in links) + '\n')
 
     # -- research sources (existing RAG + web search) --
 
@@ -2756,6 +2824,8 @@ class DashboardServer:
             company_block = ('\nConfigured company details (operator '
                              'settings — treat as verified):\n' +
                              '\n'.join(f'- {ln}' for ln in company_lines) + '\n')
+        links = self._campaign_parse_links(doc.get('links'))
+        links_block = self._campaign_links_block(links)
 
         def rag_knowledge_block(excerpts, max_len=400, limit=5):
             cleaned = []
@@ -2783,14 +2853,16 @@ class DashboardServer:
 
         if phase == 'understand':
             rag_facts = await self._campaign_rag_facts([prompt])
-            knowledge = company_block + rag_knowledge_block(rag_facts)
+            knowledge = company_block + rag_knowledge_block(rag_facts) + \
+                links_block
             data = await self._campaign_llm_json(
                 'You are a senior advertising strategist. Analyse a '
                 'promotional campaign request and return a brief. Configured '
                 'company details and knowledge base excerpts are '
                 'authoritative: resolve ambiguous names, abbreviations or '
                 'product references from them rather than an unrelated '
-                'industry, and never invent company facts.',
+                'industry, and never invent company facts. The post must have '
+                'one clear motive a reader immediately understands.',
                 f'User request: {prompt}{extra}{knowledge}\nIdentify the campaign '
                 'objective, target audience, product/service, promotional '
                 'angle and one key message. Return JSON keys: objective, '
@@ -2879,26 +2951,32 @@ class DashboardServer:
                                 'only):\n' +
                                 '\n'.join(f'- {f}' for f in external))
             lang_phrase = persona_language or \
-                'the same language as the user\'s request'
+                'simple, everyday English (short sentences, easy words)'
             data = await self._campaign_llm_json(
                 'You are a professional advertising copywriter. Write '
                 f'polished promotional copy in {lang_phrase}. Company facts '
                 'must come only from the authoritative details and verified '
                 'facts given; never invent features, pricing, offers or '
                 'statistics, and never switch the company into an unrelated '
-                'industry.',
+                'industry. Write for a general audience: short sentences, '
+                'everyday words, no jargon and no corporate buzzwords. Make '
+                'the motive obvious in the first line — what this is, who it '
+                'is for and what the reader gets. Add 3–6 relevant emojis '
+                'naturally to the headline, copy or CTA. Never write hashtags '
+                'and never write URLs; the exact links are appended '
+                'automatically.',
                 f'User request: {prompt}{extra}\nBrief: {json.dumps(brief)}\n\n'
-                f'{facts_block}\n\nReturn JSON keys: headline (short, punchy), '
-                'copy (2–4 short paragraphs of promotional text), benefits '
+                f'{facts_block}{links_block}\n\nReturn JSON keys: headline '
+                '(short, punchy, may include one emoji), copy (2–4 short '
+                'paragraphs of simple promotional text with emojis), benefits '
                 '(list of 3–5 short benefit lines), cta (one clear call to '
-                'action), hashtags (string of 3–6 hashtags).',
+                'action, may include an emoji). Do not return hashtags.',
                 max_tokens=2000)
             return {
                 'headline': self._campaign_str(data.get('headline')),
                 'copy': self._campaign_str(data.get('copy')),
                 'benefits': self._campaign_str_list(data.get('benefits')),
                 'cta': self._campaign_str(data.get('cta')),
-                'hashtags': self._campaign_str(data.get('hashtags')),
             }
 
         if phase == 'visual':
@@ -2914,14 +2992,21 @@ class DashboardServer:
             knowledge = company_block + rag_knowledge_block(rag_excerpts)
             data = await self._campaign_llm_json(
                 'You are a visual creative director and image-prompt '
-                'engineer for a text-to-image model. Create an independent '
-                'visual concept — do NOT copy the promotional text into the '
-                'image prompt; translate the message into a scene. Keep the '
-                'image free of readable text, letters and logos rendered by '
-                'the model; leave clean negative space where typography or '
-                'a logo can be added later. The scene must reflect the '
-                'company\'s actual business from the company details and '
-                'knowledge base, never an unrelated industry.',
+                'engineer for a text-to-image model. Create a rich, '
+                'story-driven scene that a viewer understands at a glance — '
+                'not an abstract diagram. Show the company\'s actual work, '
+                'real people using the product or service, and the benefit in '
+                'action. Include specific details: the main subject, clothing '
+                'or uniform, tools and equipment, environment, background '
+                'activity, time of day, weather, expressions, gestures and a '
+                'clear focal point. The scene must explain the post without '
+                'any words. Avoid glowing holograms, pyramids, charts, UI '
+                'overlays, floating icons and gibberish text. Keep the image '
+                'free of readable text, letters and logos rendered by the '
+                'model; leave clean negative space where typography or a logo '
+                'can be added later. The scene must reflect the company\'s '
+                'actual business from the company details and knowledge base, '
+                'never an unrelated industry.',
                 f'Campaign request: {prompt}{extra}{knowledge}\nBrief: {json.dumps(brief)}\n'
                 f'Promotional headline: {text_out.get("headline") or ""}\n'
                 f'Main copy (for message context only, do not transcribe): '
@@ -2930,15 +3015,18 @@ class DashboardServer:
                 'visual subject, storytelling/composition, background and '
                 'environment, lighting and colour palette, camera '
                 'perspective and framing, negative space for typography, '
-                'brand feel and logo placement area, visual style), '
-                'negative_prompt (comma-separated things to avoid), '
-                'aspect_ratio (one of "1024x1024", "768x1024", "720x1280", '
-                '"1024x768", "1280x720"), style_notes (short string).',
+                'brand feel and logo placement area, visual style — make it '
+                'concrete, human and specific), negative_prompt '
+                '(comma-separated things to avoid), aspect_ratio (one of '
+                '"1024x1024", "768x1024", "720x1280", "1024x768", '
+                '"1280x720"), style_notes (short string).',
                 max_tokens=2000)
             return {
                 'image_prompt': self._campaign_str(data.get('image_prompt')),
                 'negative_prompt': self._campaign_str(data.get('negative_prompt')) or
-                    'blurry, deformed, watermark, text, letters, logo',
+                    'blurry, deformed, watermark, text, letters, logo, '
+                    'abstract diagram, glowing hologram, pyramid, chart, '
+                    'UI overlay, gibberish',
                 'aspect_ratio': self._campaign_str(data.get('aspect_ratio')) or '1024x1024',
                 'style_notes': self._campaign_str(data.get('style_notes')),
             }
@@ -2964,12 +3052,13 @@ class DashboardServer:
             text_out = (phases.get('text') or {}).get('output') or {}
             visual = (phases.get('visual') or {}).get('output') or {}
             image_out = (phases.get('image') or {}).get('output') or {}
+            links = self._campaign_parse_links(doc.get('links'))
             final = {
                 'headline': text_out.get('headline') or '',
                 'copy': text_out.get('copy') or '',
                 'benefits': text_out.get('benefits') or [],
                 'cta': text_out.get('cta') or '',
-                'hashtags': text_out.get('hashtags') or '',
+                'links': links,
                 'image_prompt': visual.get('image_prompt') or image_out.get('image_prompt') or '',
                 'negative_prompt': visual.get('negative_prompt') or '',
                 'image_id': image_out.get('image_id') or '',
@@ -2983,7 +3072,7 @@ class DashboardServer:
                     'image_id': final['image_id'],
                     'image_source': final['image_source'],
                     'compiled_fields': ['headline', 'copy', 'benefits',
-                                        'cta', 'hashtags', 'image']}
+                                        'cta', 'links', 'image']}
 
         raise RuntimeError(f'Unknown campaign phase: {phase}')
 
@@ -3094,6 +3183,7 @@ class DashboardServer:
             cid = secrets.token_hex(8)
         doc = {'_id': cid, 'prompt': prompt[:4000],
                'instructions': str(body.get('instructions') or '').strip()[:2000],
+               'links': self._campaign_parse_links(body.get('links')),
                'status': 'generating', 'phases': self._campaign_new_phases(),
                'final': {}, 'approved_snapshot': None,
                'reference_data': reference['data'] if reference else None,
@@ -3126,12 +3216,17 @@ class DashboardServer:
         if not doc:
             return self._fail('Campaign not found', 404)
         final = dict(doc.get('final') or {})
-        for key in ('headline', 'copy', 'cta', 'hashtags', 'image_prompt',
+        final.pop('hashtags', None)
+        for key in ('headline', 'copy', 'cta', 'image_prompt',
                     'negative_prompt'):
             if key in body:
                 final[key] = self._campaign_str(body.get(key))
         if 'benefits' in body:
             final['benefits'] = self._campaign_str_list(body.get('benefits'))
+        links = self._campaign_parse_links(
+            body.get('links') if 'links' in body else
+            (final.get('links') if 'links' in final else doc.get('links')))
+        final['links'] = links
         # Keep phase outputs in sync with the edits so a later compile
         # (e.g. image-only regeneration) rebuilds `final` from the edited
         # draft instead of clobbering it with the original generation.
@@ -3144,15 +3239,18 @@ class DashboardServer:
             phases[name] = entry
         text_out = phases['text'].get('output')
         if isinstance(text_out, dict):
-            for key in ('headline', 'copy', 'benefits', 'cta', 'hashtags'):
+            text_out.pop('hashtags', None)
+            for key in ('headline', 'copy', 'benefits', 'cta'):
                 if key in body:
                     text_out[key] = final.get(key)
+            if 'links' in body:
+                text_out['links'] = links
         visual_out = phases['visual'].get('output')
         if isinstance(visual_out, dict):
             for key in ('image_prompt', 'negative_prompt'):
                 if key in body:
                     visual_out[key] = final.get(key)
-        update = {'final': final, 'phases': phases,
+        update = {'final': final, 'phases': phases, 'links': links,
                   'updated_at': datetime.now(timezone.utc)}
         if doc.get('status') == 'approved':
             # Edits after approval become a draft; the approved snapshot
@@ -3168,6 +3266,9 @@ class DashboardServer:
         if not doc:
             return self._fail('Campaign not found', 404)
         final = dict(doc.get('final') or {})
+        final.pop('hashtags', None)
+        final['links'] = self._campaign_parse_links(
+            final.get('links') if 'links' in final else doc.get('links'))
         if not (final.get('headline') or final.get('copy')) \
                 or not (final.get('image_id') or final.get('image_source') == 'upload'):
             return self._fail(

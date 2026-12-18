@@ -2032,6 +2032,11 @@ function campUploadChip(kind,file){
   if(!file)return`<button class="btn sm ghost" data-act="${kind==='ref'?'camp-ref-pick':'camp-logo-pick'}">${icon('i-image')}${kind==='ref'?'Reference image':'Company logo'}</button>`;
   return `<span class="camp-upload-chip">${icon('i-image')}<span>${esc(file.name||kind)}</span><button class="mini" data-act="${kind==='ref'?'camp-ref-remove':'camp-logo-remove'}" title="Remove">✕</button></span>`;
 }
+function campLinksText(links){
+  return (Array.isArray(links)?links:[])
+    .map(l=>`${l&&l.label?String(l.label)+' | ':''}${l&&l.url?String(l.url):''}`)
+    .filter(Boolean).join('\n');
+}
 function campPreviewHtml(data){
   const final=(data&&data.final)||{};
   const hasFinal=final.headline||final.copy||data?.image_url;
@@ -2071,7 +2076,7 @@ function campPreviewHtml(data){
         <div class="field"><label for="campCopy">Promotional copy</label><textarea id="campCopy" rows="5">${esc(final.copy||'')}</textarea></div>
         <div class="field"><label for="campBenefits">Key benefits (one per line)</label><textarea id="campBenefits" rows="3">${esc(benefits)}</textarea></div>
         <div class="field"><label for="campCta">Call to action</label><input id="campCta" value="${esc(final.cta||'')}"></div>
-        <div class="field" style="margin-bottom:0"><label for="campHashtags">Hashtags</label><input id="campHashtags" value="${esc(final.hashtags||'')}"></div>
+        <div class="field" style="margin-bottom:0"><label for="campLinksEdit">Links (one per line: Label | URL)</label><textarea id="campLinksEdit" rows="3" placeholder="Join group | https://t.me/yourgroup">${esc(campLinksText(final.links))}</textarea><div class="hint" style="margin-top:5px">Saved with this campaign and added to the post exactly as written.</div></div>
       </div>
     </div>
     <div class="camp-final-actions">
@@ -2084,7 +2089,7 @@ function campPreviewHtml(data){
 }
 function attachCampPreviewHandlers(){
   const box=$('#campPreview');if(!box)return;
-  ['campHeadline','campCopy','campBenefits','campCta','campHashtags','campImagePrompt','campNegative'].forEach(id=>{
+  ['campHeadline','campCopy','campBenefits','campCta','campLinksEdit','campImagePrompt','campNegative'].forEach(id=>{
     const el=document.getElementById(id);
     if(el)el.addEventListener('change',()=>saveCampEdits(true));
   });
@@ -2137,6 +2142,8 @@ async function loadCurrentCamp(){
   const promptEl=$('#campPrompt'),insEl=$('#campInstructions');
   if(promptEl&&document.activeElement!==promptEl)promptEl.value=d.campaign.prompt||'';
   if(insEl&&document.activeElement!==insEl)insEl.value=d.campaign.instructions||'';
+  const linksEl=$('#campLinks');
+  if(linksEl&&document.activeElement!==linksEl)linksEl.value=campLinksText(d.campaign.links);
   syncCampPhases(d.campaign);syncCampPreview(d.campaign,true);
   if(d.campaign.status==='generating')startCampPoll();
   return d.campaign;
@@ -2160,6 +2167,11 @@ async function renderCampaigns(){
       <div class="field">
         <label for="campInstructions">Additional instructions (optional)</label>
         <input id="campInstructions" placeholder="Tone, audience, language, length…" value="${esc(data?.instructions||'')}">
+      </div>
+      <div class="field">
+        <label for="campLinks">Links to include (optional)</label>
+        <textarea id="campLinks" rows="2" placeholder="One per line — Label | https://t.me/yourgroup">${esc(campLinksText(data?.links))}</textarea>
+        <div class="hint" style="margin-top:5px">Each line is saved with the campaign and added to the post exactly as written.</div>
       </div>
       <div class="field" style="margin-bottom:4px"><label>Reference &amp; logo (optional)</label></div>
       <div class="camp-upload-row">${campUploadChip('ref',state.camp.refFile)}${campUploadChip('logo',state.camp.logoFile)}</div>
@@ -2189,9 +2201,10 @@ async function generateCampaign(){
   const prompt=($('#campPrompt')?.value||'').trim();
   if(!prompt)return toast('Describe what you want to promote first',true);
   const instructions=($('#campInstructions')?.value||'').trim();
+  const links=($('#campLinks')?.value||'').trim();
   state.camp.busy=true;
   try{
-    const body={prompt,instructions};
+    const body={prompt,instructions,links};
     if(state.camp.refFile)body.reference={filename:state.camp.refFile.name,content_type:state.camp.refFile.type,data:await fileData(state.camp.refFile)};
     if(state.camp.logoFile)body.logo={filename:state.camp.logoFile.name,content_type:state.camp.logoFile.type,data:await fileData(state.camp.logoFile)};
     const d=await post('/api/campaigns',body);
@@ -2209,7 +2222,7 @@ function campCollectEdits(){
   return{
     headline:v('campHeadline'),copy:v('campCopy'),
     benefits:v('campBenefits').split('\n').map(s=>s.trim()).filter(Boolean),
-    cta:v('campCta'),hashtags:v('campHashtags'),
+    cta:v('campCta'),links:v('campLinksEdit'),
     image_prompt:v('campImagePrompt'),negative_prompt:v('campNegative')
   };
 }
@@ -2329,15 +2342,18 @@ async function previewCampSaved(id){
       <div class="field"><label>Promotional copy</label><textarea rows="5" disabled>${esc(shown.copy||'')}</textarea></div>
       ${benefits?`<div class="field"><label>Key benefits</label><textarea rows="3" disabled>${esc(benefits)}</textarea></div>`:''}
       <div class="field"><label>Call to action</label><input value="${esc(shown.cta||'')}" disabled></div>
-      <div class="field" style="margin-bottom:0"><label>Hashtags</label><input value="${esc(shown.hashtags||'')}" disabled></div></div>
+      <div class="field" style="margin-bottom:0"><label>Links</label><textarea rows="2" disabled placeholder="No links">${esc(campLinksText(shown.links))}</textarea></div></div>
     </div>`;
   }catch(e){body.innerHTML=`<div class="camp-empty">${esc(e.message)}</div>`;}
 }
 function campBroadcastText(shown){
   const s=shown||{};
   const benefits=Array.isArray(s.benefits)?s.benefits:String(s.benefits||'').split('\n').map(x=>x.trim()).filter(Boolean);
-  const hashtags=Array.isArray(s.hashtags)?s.hashtags.join(' '):String(s.hashtags||'');
-  return [s.headline,s.copy,benefits.length?benefits.map(b=>'• '+b).join('\n'):'',s.cta,hashtags]
+  const links=(Array.isArray(s.links)?s.links:[]).map(l=>{
+    const label=String(l&&l.label||'').trim(),url=String(l&&l.url||'').trim();
+    return url?(label?`🔗 ${label}: ${url}`:`🔗 ${url}`):'';
+  }).filter(Boolean);
+  return [s.headline,s.copy,benefits.length?benefits.map(b=>'• '+b).join('\n'):'',s.cta,links.join('\n')]
     .filter(x=>String(x||'').trim()).join('\n\n').slice(0,4096);
 }
 async function openBroadcastWhenReady(){
