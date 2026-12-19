@@ -989,6 +989,45 @@ async def test_schedule_default_timezone_is_kolkata(api, db):
     assert "db.collection('broadcast_templates')" in src
 
 
+async def test_broadcast_sends_use_generous_timeouts(api, db):
+    '''Immediate + scheduled sends pass explicit generous timeouts:
+    PTB's 5s write default makes photo uploads die with TimedOut on
+    slow links (Render free tier), which is not retried.'''
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    from sirchatalot.broadcasts import BroadcastService, SEND_TIMEOUTS
+    from sirchatalot.commands import ROLE_MASTER
+    from sirchatalot.groups import GroupStore
+
+    await api.post('/api/groups', json={'chat_id': '-100', 'title': 'A'})
+
+    class Bot:
+        def __init__(self):
+            self.calls = []
+
+        async def send_photo(self, **kwargs):
+            self.calls.append(kwargs)
+            return type('M', (), {'message_id': 7})()
+
+    class Center:
+        cfg = SimpleNamespace(
+            telegram=SimpleNamespace(admin_id=999))
+
+        async def role_for(self, actor_id):
+            return ROLE_MASTER
+
+    bot = Bot()
+    service = BroadcastService(db, GroupStore(db), Center(), bot)
+    result = await service.send(actor_id=999, kind='photo', text='hi',
+                                group_ids=['-100'], media=BytesIO(b'x'))
+    assert result['sent'] == 1, result
+    assert bot.calls, 'send_photo was not called'
+    sent_kwargs = bot.calls[0]
+    assert sent_kwargs['write_timeout'] == SEND_TIMEOUTS['write_timeout'] == 60.0
+    assert sent_kwargs['read_timeout'] == 60.0
+
+
 async def test_broadcast_inline_buttons(api, db):
     '''Composer inline buttons validate, ride the immediate broadcast,
     persist on templates, and attach to template schedules.'''

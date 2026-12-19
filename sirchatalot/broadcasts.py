@@ -39,6 +39,18 @@ MEDIA_METHODS = {
     'document': 'send_document',
 }
 
+# Per-call Telegram request timeouts for every broadcast/schedule send.
+# PTB defaults (read/write 5s) are far too tight for media uploads on
+# slow links (Render free tier): a photo write that takes >5s raises
+# TimedOut and the message is lost. 60s write/read comfortably covers
+# multi-MB uploads while still failing a genuinely stuck request.
+SEND_TIMEOUTS = {
+    'connect_timeout': 10.0,
+    'read_timeout': 60.0,
+    'write_timeout': 60.0,
+    'pool_timeout': 10.0,
+}
+
 # Random pause between consecutive broadcast sends so delivery rolls
 # out smoothly (human-like pacing, avoids Telegram flood limits).
 BROADCAST_JITTER_MIN_SECONDS = 0.6
@@ -130,6 +142,7 @@ class BroadcastService:
         and transient network/DNS failures with a short backoff retry.
         Timeouts are NOT retried: the message may already have been
         delivered, so re-sending could duplicate it.'''
+        kwargs = {**SEND_TIMEOUTS, **kwargs}
         try:
             return await method(**kwargs)
         except RetryAfter as exc:
@@ -561,7 +574,7 @@ class ScheduleService:
                     await _broadcast_jitter_sleep()
                 paced = True
                 method = getattr(self.bot, MEDIA_METHODS[kind])
-                kwargs = {'chat_id': int(chat_id)}
+                kwargs = {'chat_id': int(chat_id), **SEND_TIMEOUTS}
                 text = entry_text
                 if kind == 'text':
                     kwargs['text'] = text
@@ -585,6 +598,7 @@ class ScheduleService:
             try:
                 await self.bot.send_message(
                     chat_id=int(self.admin_id),
+                    **SEND_TIMEOUTS,
                     text=(f"Scheduled message sent to {entry_sent} group(s): "
                           f"{entry_text[:200]}"))
             except Exception:
@@ -638,7 +652,8 @@ class ScheduleService:
                 fresh.name = filename
             except Exception:
                 pass
-            message = await method(chat_id=int(chat_id), **{kind: fresh})
+            message = await method(chat_id=int(chat_id), **SEND_TIMEOUTS,
+                                   **{kind: fresh})
         except Exception:
             logger.debug('Template media upload via send method failed',
                          exc_info=True)
