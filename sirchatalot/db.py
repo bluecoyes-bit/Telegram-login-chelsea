@@ -18,6 +18,7 @@ import inspect
 import json
 import os
 import time
+from copy import deepcopy
 from datetime import datetime, timezone
 from functools import wraps
 
@@ -202,6 +203,17 @@ class Database:
         self._mongo_db = None
         self._bucket = None
         self._bucket_factory = bucket_factory or AsyncGridFSBucket
+        # In-memory caches for hot, rarely-changing reads (meta flags,
+        # operator settings, the schedule list, group defaults feed off
+        # settings). Every uncached call is a Mongo round-trip; the
+        # scheduler ticks every 20s and message handlers read settings
+        # per message, so without this the Atlas request rate is
+        # dominated by metadata reads. Writes invalidate immediately;
+        # TTL backstops any writer outside this process.
+        self._meta_cache: dict = {}
+        self._setting_cache: dict = {}
+        self._scheduled_cache: list[dict] | None = None
+        self._scheduled_cached_at = 0.0
 
     # ---- lifecycle ----
 
@@ -221,6 +233,9 @@ class Database:
         self._mongo_db = self._client[self.db_name]
         self._bucket = self._bucket_factory(
             self._mongo_db, f'{self.prefix}files')
+        self._meta_cache.clear()
+        self._setting_cache.clear()
+        self._scheduled_cache = None
         await self._ensure_indexes()
         logger.info('MongoDB connected (database=%s, prefix=%s)',
                     self.db_name, self.prefix)
@@ -235,6 +250,9 @@ class Database:
         self._client = None
         self._mongo_db = None
         self._bucket = None
+        self._meta_cache.clear()
+        self._setting_cache.clear()
+        self._scheduled_cache = None
         logger.info('MongoDB connection closed')
 
     @property
@@ -301,36 +319,57 @@ class Database:
 
     @guard(None)
     async def get_meta(self, key: str) -> str | None:
+        cached = self._meta_cache.get(key)
+        if cached is not None and cached[1] > time.monotonic():
+            return cached[0]
         doc = await self.collection('meta').find_one({'_id': key})
-        return doc['value'] if doc else None
+        value = doc['value'] if doc else None
+        self._meta_cache[key] = (value, time.monotonic() + 30.0)
+        return value
 
     @guard(None, write=True)
     async def set_meta(self, key: str, value: str) -> None:
         await self.collection('meta').update_one(
             {'_id': key}, {'$set': {'value': value}}, upsert=True)
+        self._meta_cache[key] = (value, time.monotonic() + 30.0)
 
     # ---- JSON settings documents (persona, behaviour, groups, commands) ----
 
     @guard(None)
     async def get_setting(self, name: str) -> dict | None:
-        '''Read a namespaced JSON document from the shared settings collection.'''
+        '''Read a namespaced JSON document from the shared settings collection.
+
+        Short process-local cache (15s): settings are operator-managed
+        (dashboard/persisted config only), never bot-written per message,
+        so this kills the per-message settings round-trip without any
+        visible staleness. Callers get a deep copy so in-place mutation
+        of the result cannot poison the cache.'''
+        cached = self._setting_cache.get(name)
+        if cached is not None and cached[1] > time.monotonic():
+            return deepcopy(cached[0]) if cached[0] is not None else None
         doc = await self.collection('settings').find_one(
             {'_id': f'{SETTING_PREFIX}{name}'})
-        if not doc:
-            return None
-        value = doc.get('value')
-        return value if isinstance(value, dict) else None
+        value = None
+        if doc:
+            stored = doc.get('value')
+            value = stored if isinstance(stored, dict) else None
+        self._setting_cache[name] = (value, time.monotonic() + 15.0)
+        return deepcopy(value) if value is not None else None
 
     @guard(None, write=True)
     async def set_setting(self, name: str, value: dict) -> None:
         await self.collection('settings').update_one(
             {'_id': f'{SETTING_PREFIX}{name}'},
             {'$set': {'value': value, 'updated_at': self._now()}}, upsert=True)
+        self._setting_cache[name] = (
+            deepcopy(value) if isinstance(value, dict) else None,
+            time.monotonic() + 15.0)
 
     @guard(False, write=True)
     async def delete_setting(self, name: str) -> bool:
         result = await self.collection('settings').delete_one(
             {'_id': f'{SETTING_PREFIX}{name}'})
+        self._setting_cache.pop(name, None)
         return result.deleted_count > 0
 
     # ---- users ----
@@ -1264,16 +1303,37 @@ class Database:
             {'_id': str(entry['id'])},
             {'$set': {**entry, '_id': str(entry['id']), 'updated_at': self._now()}},
             upsert=True)
+        # Patch the cached entry in place so the next scheduler tick
+        # sees the change without a fresh query (writes are rare).
+        if self._scheduled_cache is not None:
+            for i, current in enumerate(self._scheduled_cache):
+                if str(current.get('id') or current.get('_id')) == str(entry['id']):
+                    self._scheduled_cache[i] = deepcopy(entry)
+                    break
+            else:
+                self._scheduled_cache.append(deepcopy(entry))
 
     @guard(list)
     async def list_scheduled(self) -> list[dict]:
-        return [dict(doc) async for doc in
-                self.collection('scheduled_messages').find({}).sort('hour', ASCENDING)]
+        now = time.monotonic()
+        if (self._scheduled_cache is not None
+                and now - self._scheduled_cached_at < 60.0):
+            return deepcopy(self._scheduled_cache)
+        entries = [dict(doc) async for doc in
+                   self.collection('scheduled_messages').find(
+                       {}).sort('hour', ASCENDING)]
+        self._scheduled_cache = deepcopy(entries)
+        self._scheduled_cached_at = now
+        return entries
 
     @guard(False, write=True)
     async def delete_scheduled(self, entry_id: str) -> bool:
         result = await self.collection('scheduled_messages').delete_one(
             {'_id': str(entry_id)})
+        if self._scheduled_cache is not None:
+            self._scheduled_cache = [
+                e for e in self._scheduled_cache
+                if str(e.get('id') or e.get('_id')) != str(entry_id)]
         return result.deleted_count > 0
 
     # ---- helpers ----

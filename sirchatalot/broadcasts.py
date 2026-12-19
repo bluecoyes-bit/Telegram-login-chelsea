@@ -407,7 +407,11 @@ class ScheduleService:
 
     async def _loop(self):
         while True:
-            await asyncio.sleep(20)
+            # 60s cadence: schedules resolve to the minute, so a finer
+            # tick only burns queries. list_scheduled is cached for 60s
+            # in db.py, so a tick normally costs one meta read (also
+            # cached) unless an entry is due.
+            await asyncio.sleep(60)
             try:
                 await self.tick()
             except asyncio.CancelledError:

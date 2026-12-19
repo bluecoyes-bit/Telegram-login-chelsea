@@ -37,7 +37,7 @@ class TelegramNetworkConfig(StrictModel):
     pool_timeout: float = Field(default=20.0, gt=0)
     connection_pool_size: int = Field(default=256, ge=1)
     get_updates_pool_size: int = Field(default=8, ge=1)
-    poll_interval: float = Field(default=1.0, ge=0)   # pause between getUpdates calls
+    poll_interval: float = Field(default=2.0, ge=0)   # pause between getUpdates calls (adds ≤2s latency; halves idle getUpdates requests)
     poll_timeout: float = Field(default=30.0, gt=0)   # long polling timeout
     # how often the bot pings the API and refreshes the heartbeat file
     heartbeat_seconds: float = Field(default=60.0, gt=0)

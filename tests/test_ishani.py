@@ -989,6 +989,44 @@ async def test_schedule_default_timezone_is_kolkata(api, db):
     assert "db.collection('broadcast_templates')" in src
 
 
+async def test_db_read_caches_cut_metadata_round_trips(db):
+    '''get_meta/get_setting/list_scheduled are cached in-process so the
+    scheduler tick and per-message settings reads do not hit Mongo on
+    every call; writes update the cache immediately, and schedule
+    mutations patch the cached list without a fresh query.'''
+    import time
+
+    await db.set_meta('bot_paused', '1')
+    assert await db.get_meta('bot_paused') == '1'
+    # mutate storage behind the cache's back: a cached read must still
+    # serve the value without a round-trip until TTL expiry
+    for doc in db._client['sirchatalot']['sirchatalot_meta'].docs:
+        doc['value'] = '0'
+    assert await db.get_meta('bot_paused') == '1'
+
+    await db.set_setting('probe', {'a': 1})
+    got = await db.get_setting('probe')
+    assert got == {'a': 1}
+    got['a'] = 99            # caller mutation must not poison the cache
+    assert await db.get_setting('probe') == {'a': 1}
+
+    # schedule list: first read populates the cache; a second read must
+    # not re-query, and save/delete patch the cached list
+    await db.save_scheduled({'id': 's1', 'hour': 9, 'minute': 0, 'enabled': True})
+    first = await db.list_scheduled()
+    assert [e['id'] for e in first] == ['s1']
+    await db.save_scheduled({'id': 's1', 'hour': 10, 'minute': 30, 'enabled': True})
+    assert (await db.list_scheduled())[0]['hour'] == 10
+    await db.save_scheduled({'id': 's2', 'hour': 11, 'minute': 0, 'enabled': True})
+    assert len(await db.list_scheduled()) == 2
+    assert await db.delete_scheduled('s1') is True
+    assert [e['id'] for e in await db.list_scheduled()] == ['s2']
+
+    # TTL expiry forces a fresh read (storage now says bot_paused=0)
+    db._meta_cache['bot_paused'] = ('1', time.monotonic() - 1)
+    assert await db.get_meta('bot_paused') == '0'
+
+
 async def test_broadcast_sends_use_generous_timeouts(api, db):
     '''Immediate + scheduled sends pass explicit generous timeouts:
     PTB's 5s write default makes photo uploads die with TimedOut on

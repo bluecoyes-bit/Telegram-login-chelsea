@@ -7029,10 +7029,30 @@ class DashboardServer:
         return web.json_response({'status': 'ok' if ok else 'unavailable'},
                                  status=200 if ok else 503)
 
-    async def index(self, request):
+    # Dashboard HTML is ~370KB and was re-read from disk on every
+    # request; cache the bytes in memory (refreshed when the file's
+    # mtime changes, so deploys still pick up new pages immediately).
+    _page_cache: dict = {}
+
+    def _read_page(self, path: Path) -> str | None:
         try:
-            text = Path(self.path).read_text(encoding='utf-8')
+            mtime = path.stat().st_mtime
         except OSError:
+            return None
+        key = str(path)
+        cached = self._page_cache.get(key)
+        if cached is not None and cached[0] == mtime:
+            return cached[1]
+        try:
+            text = path.read_text(encoding='utf-8')
+        except OSError:
+            return None
+        self._page_cache[key] = (mtime, text)
+        return text
+
+    async def index(self, request):
+        text = self._read_page(Path(self.path))
+        if text is None:
             return web.Response(text='dashboard.html not found', status=404)
         return web.Response(text=text, content_type='text/html',
                             headers={'Cache-Control': 'no-store'})
@@ -7044,9 +7064,8 @@ class DashboardServer:
         return await self._serve_page('behaviour.html')
 
     async def _serve_page(self, name: str):
-        try:
-            text = (Path(self.path).parent / name).read_text(encoding='utf-8')
-        except OSError:
+        text = self._read_page(Path(self.path).parent / name)
+        if text is None:
             return web.Response(text=f'{name} not found', status=404)
         return web.Response(text=text, content_type='text/html',
                             headers={'Cache-Control': 'no-store'})

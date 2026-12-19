@@ -4483,7 +4483,7 @@ async function renderSettings(){
   </div>`;
   renderAdmins();loadInvokeaiSettingsHint();loadStorageSettings();loadSettingsLive();attachModelFormDraft();loadMtprotoSettings();
   clearInterval(state.settingsLiveTimer);
-  state.settingsLiveTimer=setInterval(()=>{if(!document.querySelector('#botLivePill')){clearInterval(state.settingsLiveTimer);return;}loadSettingsLive();},30000);
+  state.settingsLiveTimer=setInterval(()=>{if(!document.querySelector('#botLivePill')){clearInterval(state.settingsLiveTimer);return;}loadSettingsLive();},60000);
 }
 function renderAdmins(){
   const box=$('#adminList');if(!box)return;
