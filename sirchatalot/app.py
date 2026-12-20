@@ -709,18 +709,26 @@ def run() -> None:
                 logger.info('Early dashboard listening (own thread)')
                 # This thread's Database must be connected too —
                 # PyMongo clients are loop-bound, so the bot's db
-                # cannot be shared here. Keep retrying in the
-                # background: the port stays open (Render health
-                # check passes) while DB endpoints recover once
-                # Mongo accepts the connection.
-                while True:
-                    try:
-                        await dash_db.connect()
-                        break
-                    except Exception:
-                        logger.warning(
-                            'Early dashboard DB connect failed; retrying in 10s')
-                        await asyncio.sleep(10)
+                # cannot be shared here. Connect in a BACKGROUND task:
+                # awaiting it here would block run_forever() and stall
+                # every aiohttp handler (the loop is single-threaded),
+                # leaving the port open but requests unserved while
+                # connect() grinds through index creation. The port
+                # stays open (Render health check passes); DB routes
+                # answer 500 until connected, then recover on their
+                # own without a restart.
+                async def _connect_bg() -> None:
+                    while True:
+                        try:
+                            await dash_db.connect()
+                            logger.info('Early dashboard DB connected')
+                            return
+                        except Exception:
+                            logger.warning(
+                                'Early dashboard DB connect failed; retrying in 10s')
+                            await asyncio.sleep(10)
+
+                loop.create_task(_connect_bg())
 
             loop.run_until_complete(_start())
             loop.run_forever()
