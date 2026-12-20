@@ -703,8 +703,26 @@ def run() -> None:
             asyncio.set_event_loop(loop)
             dash_db = Database()
             dash = DashboardServer(dash_db, cfg, early_app)
-            loop.run_until_complete(dash.start())
-            logger.info('Early dashboard listening (own thread)')
+
+            async def _start() -> None:
+                await dash.start()
+                logger.info('Early dashboard listening (own thread)')
+                # This thread's Database must be connected too —
+                # PyMongo clients are loop-bound, so the bot's db
+                # cannot be shared here. Keep retrying in the
+                # background: the port stays open (Render health
+                # check passes) while DB endpoints recover once
+                # Mongo accepts the connection.
+                while True:
+                    try:
+                        await dash_db.connect()
+                        break
+                    except Exception:
+                        logger.warning(
+                            'Early dashboard DB connect failed; retrying in 10s')
+                        await asyncio.sleep(10)
+
+            loop.run_until_complete(_start())
             loop.run_forever()
         except Exception:
             logger.exception('Early dashboard thread died; boot continues')
