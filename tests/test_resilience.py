@@ -220,7 +220,7 @@ def run_with_outcomes(monkeypatch, outcomes, watchdog_restarts=()):
     built = []
     restarts = list(watchdog_restarts)
 
-    def fake_build(cfg, db, watchdog):
+    def fake_build(cfg, db, watchdog, **_kwargs):
         watchdog.restart_requested = restarts.pop(0) if restarts else False
         application = StubApplication(outcomes[len(built)])
         built.append(application)

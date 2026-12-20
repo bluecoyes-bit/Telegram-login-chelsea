@@ -525,7 +525,8 @@ def register_handlers(application: Application) -> None:
 
 
 def build_application(cfg: AppConfig, db: Database,
-                      watchdog: ConnectionWatchdog) -> Application:
+                      watchdog: ConnectionWatchdog,
+                      shared_bot_data: dict | None = None) -> Application:
     '''Build a ready-to-poll Application. Called again on every reconnect, so
     everything bound to the event loop (HTTP clients, DB, MCP) is created here
     and torn down in post_shutdown.'''
@@ -627,6 +628,10 @@ def build_application(cfg: AppConfig, db: Database,
         builder = (builder.proxy(cfg.proxies.telegram)
                    .get_updates_proxy(cfg.proxies.telegram))
     application = builder.build()
+    if shared_bot_data is not None:
+        # The early dashboard thread reads services/scheduler from
+        # this dict; keep it the SAME object PTB writes into later.
+        application.bot_data = shared_bot_data
     dashboard_server = DashboardServer(db, cfg, application)
     register_handlers(application)
     error_notifier = ErrorNotifier(cfg.telegram.admin_id, cfg.telegram.admin_ids)
@@ -664,6 +669,49 @@ def run() -> None:
     watchdog = ConnectionWatchdog(net)
     db = Database()
     attempt = 0
+
+    # --- Early dashboard thread -------------------------------------
+    # Render's deploy health check requires the port to be listening
+    # within ~60s of process start. The normal boot path
+    # (db.connect() -> apply_overrides() -> build_application ->
+    # post_init -> dashboard.start()) can take minutes when MongoDB
+    # is cold/slow cross-ocean, which made Render report "No open
+    # ports detected" and roll back every deploy. So:
+    #   * this thread binds the port IMMEDIATELY (its own event loop
+    #     and its own Database instance — PyMongo clients are
+    #     loop/thread-bound and must not be shared),
+    #   * it shares ONE bot_data dict with the PTB application, so
+    #     handlers see live services as soon as post_init sets them,
+    #   * until then handlers degrade gracefully (services=None
+    #     fallbacks already exist in DashboardServer helpers).
+    # post_init's dashboard_server.start() then simply no-ops/fails
+    # to bind (handled as a warning) — there is only ever one
+    # listening socket, owned by this thread for the process life.
+    import threading
+
+    early_bot_data: dict = {}
+
+    class _EarlyApplication:
+        pass
+
+    early_app = _EarlyApplication()
+    early_app.bot_data = early_bot_data
+
+    def _dashboard_thread() -> None:
+        try:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            dash_db = Database()
+            dash = DashboardServer(dash_db, cfg, early_app)
+            loop.run_until_complete(dash.start())
+            logger.info('Early dashboard listening (own thread)')
+            loop.run_forever()
+        except Exception:
+            logger.exception('Early dashboard thread died; boot continues')
+
+    dash_thread = threading.Thread(
+        target=_dashboard_thread, name='dashboard-early', daemon=True)
+    dash_thread.start()
 
     while True:
         # python-telegram-bot closes its loop on shutdown; a new Application
@@ -712,7 +760,8 @@ def run() -> None:
             attempt = 0
             continue
         try:
-            application = build_application(cfg, db, watchdog)
+            application = build_application(cfg, db, watchdog,
+                                            shared_bot_data=early_bot_data)
         except Exception:
             logger.exception('Could not build the application')
             print('Could not build the application, see the log', file=sys.stderr)
