@@ -2,6 +2,7 @@
 bundled MiniLM model — no API calls, model is downloaded on first use).'''
 
 import asyncio
+import os
 import time
 
 from openai import AsyncOpenAI
@@ -68,8 +69,30 @@ class LocalEmbeddings:
         return (await self.get_embeddings([text]))[0]
 
 
+class _DisabledEmbeddings:
+    '''Lexical-fallback embeddings: retrieval uses lexical search instead
+    of vectors. Used on Render (ephemeral disk): the ONNX model is a
+    79MB download on every boot and the free 0.15-CPU instance cannot
+    run it anyway — lexical retrieval already covers queries well.'''
+
+    async def get_embeddings(self, texts: list[str]) -> list[list[float]]:
+        raise RuntimeError('local embeddings disabled on this host')
+
+    async def get_embedding(self, text: str) -> list[float]:
+        raise RuntimeError('local embeddings disabled on this host')
+
+
+def _local_embeddings_disabled() -> bool:
+    return (os.environ.get('SIRCHATALOT_DISABLE_LOCAL_EMBEDDINGS') in ('1', 'true')
+            or 'RENDER' in os.environ)
+
+
 def make_embeddings_engine(cfg: EmbeddingsConfig, proxy: str | None = None):
     if cfg.provider == 'local':
+        if _local_embeddings_disabled():
+            logger.info('Local ONNX embeddings disabled (Render/ephemeral host) — '
+                        'lexical retrieval')
+            return _DisabledEmbeddings()
         logger.info('Using local ONNX embeddings (all-MiniLM-L6-v2)')
         return LocalEmbeddings()
     return EmbeddingsEngine(cfg, proxy=proxy)

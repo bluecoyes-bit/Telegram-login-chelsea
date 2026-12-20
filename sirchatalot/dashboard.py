@@ -453,22 +453,50 @@ class DashboardServer:
 
     # ---- status / config ----
 
+    # Dashboard status counters are cached for 30s: the endpoint runs
+    # several collection scans + a ping, and the UI polls it often.
+    # On a cross-ocean DB link (Oregon -> Mumbai) each uncached call
+    # cost seconds; counts are display-only, so 30s staleness is fine.
+    _status_cache: dict = {}
+
     async def status(self, request):
         from sirchatalot.app import bot_commands
-        ids = await self._user_ids()
+        now = time.monotonic()
+        cached = self._status_cache.get('counts')
+        if cached is not None and now - cached[0] < 30.0:
+            counts = cached[1]
+            healthy = cached[2]
+        else:
+            ids, documents, chunks, memories, conversations, healthy = \
+                await asyncio.gather(
+                    self._user_ids(),
+                    self.db.collection('files').count_documents({}),
+                    self.db.count_chunks(),
+                    self.db.collection('memories').count_documents({}),
+                    self.db.collection('chat_history').count_documents({}),
+                    self.db.ping(),
+                )
+            counts = {
+                'users': len(ids),
+                'documents': documents,
+                'chunks': chunks,
+                'memories': memories,
+                'conversations': conversations,
+            }
+            self._status_cache['counts'] = (now, counts, healthy)
         model = (await self._services().registry.spec_for_user(ADMIN_CHAT_USER_ID)).name \
             if self._services() else self.cfg.default_model
         return self._ok(
             bot_online=True,
-            users=len(ids),
-            documents=await self.db.collection('files').count_documents({}),
-            chunks=await self.db.count_chunks(),
-            memories=await self.db.collection('memories').count_documents({}),
-            conversations=await self.db.collection('chat_history').count_documents({}),
+            users=counts['users'],
+            documents=counts['documents'],
+            chunks=counts['chunks'],
+            memories=counts['memories'],
+            conversations=counts['conversations'],
             model=model,
             default_model=self.cfg.default_model,
             storage='MongoDB Atlas (GridFS for originals)',
-            health='ok' if await self.db.ping() else 'degraded',
+            health='ok' if healthy else 'degraded',
             uptime_seconds=int(time.time() - self.started_at),
             authenticated=True,
             commands=[c[0] for c in bot_commands(self.cfg)],
@@ -5234,11 +5262,12 @@ class DashboardServer:
     async def groups(self, request):
         store = self._group_store()
         if request.method == 'GET':
-            # One defaults read for the whole list (effective_settings
-            # would re-read globals + the same record per group).
-            defaults = await store.global_settings()
+            # Defaults + records fetched in parallel (cross-ocean Mongo
+            # latency dominates the list endpoint otherwise).
+            defaults, all_groups = await asyncio.gather(
+                store.global_settings(), store.list_groups())
             records = []
-            for record in await store.list_groups():
+            for record in all_groups:
                 chat_id = str(record.get('chat_id') or record.get('_id'))
                 effective = normalize_settings(record.get('settings'), defaults)
                 records.append({
@@ -5253,11 +5282,14 @@ class DashboardServer:
                     'left_at': _json_safe(record.get('left_at')),
                     'created_at': _json_safe(record.get('created_at')),
                 })
-            last_sync = await self.db.get_meta('groups_last_sync')
+            last_sync, owners = await asyncio.gather(
+                self.db.get_meta('groups_last_sync'),
+                store.global_owners(),
+            )
             self._maybe_auto_sync_groups(last_sync)
             return self._ok(groups=records,
                             defaults=defaults,
-                            owners=await store.global_owners(),
+                            owners=owners,
                             last_group_sync=last_sync,
                             syncing=bool(self._group_sync_running
                                          or self._group_sync_lock.locked()),

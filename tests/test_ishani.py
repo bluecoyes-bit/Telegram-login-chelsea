@@ -989,6 +989,31 @@ async def test_schedule_default_timezone_is_kolkata(api, db):
     assert "db.collection('broadcast_templates')" in src
 
 
+async def test_local_embeddings_disabled_on_render(monkeypatch):
+    '''On Render (ephemeral disk) the local ONNX engine must not
+    download its 79MB model on every boot: make_embeddings_engine
+    returns the lexical-fallback engine instead.'''
+    import pytest
+
+    from sirchatalot.config import EmbeddingsConfig
+    from sirchatalot.files.embeddings import (
+        _DisabledEmbeddings, _local_embeddings_disabled,
+        make_embeddings_engine)
+
+    monkeypatch.setenv('RENDER', 'true')
+    assert _local_embeddings_disabled() is True
+    engine = make_embeddings_engine(EmbeddingsConfig(provider='local'))
+    assert isinstance(engine, _DisabledEmbeddings)
+    with pytest.raises(RuntimeError):
+        await engine.get_embedding('hello')
+
+    monkeypatch.delenv('RENDER', raising=False)
+    monkeypatch.setenv('SIRCHATALOT_DISABLE_LOCAL_EMBEDDINGS', '1')
+    assert _local_embeddings_disabled() is True
+    engine = make_embeddings_engine(EmbeddingsConfig(provider='local'))
+    assert isinstance(engine, _DisabledEmbeddings)
+
+
 async def test_db_read_caches_cut_metadata_round_trips(db):
     '''get_meta/get_setting/list_scheduled are cached in-process so the
     scheduler tick and per-message settings reads do not hit Mongo on
