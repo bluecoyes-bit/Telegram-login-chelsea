@@ -7292,6 +7292,9 @@ class DashboardServer:
         return app
 
     async def start(self) -> None:
+        if self._runner is not None:
+            # Already listening (started early before the bot booted).
+            return
         raw_port = (os.environ.get('PORT')
                     or os.environ.get('SIRCHATALOT_HEALTH_PORT') or '8090')
         try:

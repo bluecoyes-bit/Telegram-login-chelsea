@@ -11,7 +11,7 @@ from telegram.error import InvalidToken
 from sirchatalot import app as app_module
 from sirchatalot.app import ConnectionWatchdog, build_application
 from sirchatalot.config import TelegramConfig, TelegramNetworkConfig
-from sirchatalot.dashboard import load_overrides, save_overrides
+from sirchatalot.dashboard import DashboardServer, load_overrides, save_overrides
 from sirchatalot.health import check_heartbeat, write_heartbeat
 from tests.conftest import make_config
 
@@ -267,3 +267,65 @@ def test_run_stops_on_a_clean_shutdown(monkeypatch):
 def test_run_exits_on_an_invalid_token(monkeypatch):
     with pytest.raises(SystemExit):
         run_with_outcomes(monkeypatch, [InvalidToken('nope')])
+
+
+# ---- early dashboard shares the bot's event loop ----
+
+async def test_early_application_binds_bot_and_forwards_calls():
+    class RealApp:
+        bot = object()
+        bot_data = {'services': object()}
+
+        def __init__(self):
+            self.tasks = []
+            self.stopped = False
+
+        def create_task(self, coro, *args, **kwargs):
+            self.tasks.append(coro)
+            coro.close()
+            return 'task'
+
+        def stop_running(self):
+            self.stopped = True
+
+    shared = {}
+    early = app_module._EarlyApplication(shared)
+    assert early.bot is None
+    assert early.bot_data is shared
+
+    real = RealApp()
+    early.bind(real)
+    assert early.bot is real.bot
+    assert early.bot_data is real.bot_data
+    assert early.create_task(asyncio.sleep(0)) == 'task'
+    early.stop_running()
+    assert real.stopped
+
+
+async def test_build_application_reuses_early_dashboard_and_app(db):
+    cfg = make_config(telegram={'token': '123456:test-token'})
+    watchdog = ConnectionWatchdog(cfg.telegram.network)
+    bot_data = {}
+    early_app = app_module._EarlyApplication(bot_data)
+    dashboard = DashboardServer(db, cfg, early_app)
+
+    application = build_application(cfg, db, watchdog,
+                                    shared_bot_data=bot_data,
+                                    early_app=early_app,
+                                    dashboard=dashboard)
+    assert application.bot_data is bot_data
+    assert early_app.bot is application.bot
+    assert early_app._application is application
+
+
+async def test_dashboard_start_is_idempotent_when_already_listening(db):
+    cfg = make_config(telegram={'token': 't'})
+
+    class App:
+        bot_data = {}
+
+    server = DashboardServer(db, cfg, App())
+    sentinel = object()
+    server._runner = sentinel
+    await server.start()
+    assert server._runner is sentinel

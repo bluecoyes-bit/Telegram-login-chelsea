@@ -524,9 +524,44 @@ def register_handlers(application: Application) -> None:
     application.add_handler(MessageHandler(DOCUMENT_FILTER, handlers.downloader))
 
 
+class _EarlyApplication:
+    '''Stand-in for the PTB Application while the dashboard boots early.
+
+    The dashboard is started on the bot's own event loop BEFORE db.connect()
+    and build_application() so Render's deploy health check sees an open port
+    within seconds. PyMongo's AsyncMongoClient is bound to the event loop
+    that created it, so a separate dashboard thread/loop could not share the
+    Database or the services built on it ("Cannot use AsyncMongoClient in
+    different event loop"). This proxy keeps the dashboard and bot on ONE
+    loop: bot_data is the SAME dict PTB later uses, and bind() forwards bot
+    access, task creation and stop_running to the real Application.'''
+
+    def __init__(self, bot_data: dict):
+        self.bot_data = bot_data
+        self.bot = None
+        self._application = None
+
+    def bind(self, application: Application) -> None:
+        self._application = application
+        self.bot = getattr(application, 'bot', None)
+        self.bot_data = application.bot_data
+
+    def create_task(self, coroutine, *args, **kwargs):
+        if self._application is not None:
+            return self._application.create_task(coroutine, *args, **kwargs)
+        return asyncio.get_running_loop().create_task(coroutine)
+
+    def stop_running(self) -> None:
+        if self._application is None:
+            raise RuntimeError('Application is not running yet')
+        self._application.stop_running()
+
+
 def build_application(cfg: AppConfig, db: Database,
                       watchdog: ConnectionWatchdog,
-                      shared_bot_data: dict | None = None) -> Application:
+                      shared_bot_data: dict | None = None,
+                      early_app: _EarlyApplication | None = None,
+                      dashboard: 'DashboardServer | None' = None) -> Application:
     '''Build a ready-to-poll Application. Called again on every reconnect, so
     everything bound to the event loop (HTTP clients, DB, MCP) is created here
     and torn down in post_shutdown.'''
@@ -629,10 +664,13 @@ def build_application(cfg: AppConfig, db: Database,
                    .get_updates_proxy(cfg.proxies.telegram))
     application = builder.build()
     if shared_bot_data is not None:
-        # The early dashboard thread reads services/scheduler from
+        # The early dashboard reads services/scheduler from
         # this dict; keep it the SAME object PTB writes into later.
         application.bot_data = shared_bot_data
-    dashboard_server = DashboardServer(db, cfg, application)
+    if early_app is not None:
+        early_app.bind(application)
+    dashboard_server = dashboard or DashboardServer(
+        db, cfg, early_app if early_app is not None else application)
     register_handlers(application)
     error_notifier = ErrorNotifier(cfg.telegram.admin_id, cfg.telegram.admin_ids)
     application.bot_data['error_notifier'] = error_notifier
@@ -670,74 +708,25 @@ def run() -> None:
     db = Database()
     attempt = 0
 
-    # --- Early dashboard thread -------------------------------------
+    # --- Early dashboard (same event loop as the bot) ---------------
     # Render's deploy health check requires the port to be listening
     # within ~60s of process start. The normal boot path
     # (db.connect() -> apply_overrides() -> build_application ->
     # post_init -> dashboard.start()) can take minutes when MongoDB
     # is cold/slow cross-ocean, which made Render report "No open
-    # ports detected" and roll back every deploy. So:
-    #   * this thread binds the port IMMEDIATELY (its own event loop
-    #     and its own Database instance — PyMongo clients are
-    #     loop/thread-bound and must not be shared),
-    #   * it shares ONE bot_data dict with the PTB application, so
-    #     handlers see live services as soon as post_init sets them,
-    #   * until then handlers degrade gracefully (services=None
-    #     fallbacks already exist in DashboardServer helpers).
-    # post_init's dashboard_server.start() then simply no-ops/fails
-    # to bind (handled as a warning) — there is only ever one
-    # listening socket, owned by this thread for the process life.
-    import threading
-
+    # ports detected" and roll back every deploy. So the dashboard
+    # starts HERE, before db.connect(), on the SAME event loop the bot
+    # will use. It must NOT run in a separate thread/loop: PyMongo's
+    # AsyncMongoClient is bound to the loop that created it, so any
+    # handler touching services/DB from another loop dies with
+    # "Cannot use AsyncMongoClient in different event loop".
+    # One shared bot_data dict lets dashboard handlers see live
+    # services as soon as post_init sets them (until then they degrade
+    # gracefully — services=None fallbacks already exist). The same
+    # DashboardServer instance is handed to build_application, so
+    # post_init's dashboard_server.start() is a no-op (already bound)
+    # and post_shutdown stops it before the loop closes.
     early_bot_data: dict = {}
-
-    class _EarlyApplication:
-        pass
-
-    early_app = _EarlyApplication()
-    early_app.bot_data = early_bot_data
-
-    def _dashboard_thread() -> None:
-        try:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            dash_db = Database()
-            dash = DashboardServer(dash_db, cfg, early_app)
-
-            async def _start() -> None:
-                await dash.start()
-                logger.info('Early dashboard listening (own thread)')
-                # This thread's Database must be connected too —
-                # PyMongo clients are loop-bound, so the bot's db
-                # cannot be shared here. Connect in a BACKGROUND task:
-                # awaiting it here would block run_forever() and stall
-                # every aiohttp handler (the loop is single-threaded),
-                # leaving the port open but requests unserved while
-                # connect() grinds through index creation. The port
-                # stays open (Render health check passes); DB routes
-                # answer 500 until connected, then recover on their
-                # own without a restart.
-                async def _connect_bg() -> None:
-                    while True:
-                        try:
-                            await dash_db.connect()
-                            logger.info('Early dashboard DB connected')
-                            return
-                        except Exception:
-                            logger.warning(
-                                'Early dashboard DB connect failed; retrying in 10s')
-                            await asyncio.sleep(10)
-
-                loop.create_task(_connect_bg())
-
-            loop.run_until_complete(_start())
-            loop.run_forever()
-        except Exception:
-            logger.exception('Early dashboard thread died; boot continues')
-
-    dash_thread = threading.Thread(
-        target=_dashboard_thread, name='dashboard-early', daemon=True)
-    dash_thread.start()
 
     while True:
         # python-telegram-bot closes its loop on shutdown; a new Application
@@ -748,10 +737,18 @@ def run() -> None:
             current_loop = None
         if current_loop is None or current_loop.is_closed():
             asyncio.set_event_loop(asyncio.new_event_loop())
+        current_loop = asyncio.get_event_loop()
         watchdog._task = None
+
+        early_app = _EarlyApplication(early_bot_data)
+        early_dashboard = DashboardServer(db, cfg, early_app)
+        try:
+            current_loop.run_until_complete(early_dashboard.start())
+        except Exception:
+            logger.exception('Early dashboard could not start; boot continues')
+
         try:
             # Load saved Telegram credentials/settings before PTB initializes its Bot.
-            current_loop = asyncio.get_event_loop()
             current_loop.run_until_complete(db.connect())
             current_loop.run_until_complete(apply_overrides(cfg, db))
         except Exception:
@@ -760,34 +757,40 @@ def run() -> None:
                 current_loop.run_until_complete(db.close())
             except Exception:
                 pass
+            try:
+                current_loop.run_until_complete(early_dashboard.stop())
+            except Exception:
+                pass
             delay = RESTART_DELAYS[min(attempt, len(RESTART_DELAYS) - 1)]
             attempt += 1
             time.sleep(delay)
             continue
         if not cfg.telegram.token or cfg.telegram.token.startswith('${'):
             print('Telegram token is missing. Open the dashboard to configure it.', file=sys.stderr)
-            async def setup_dashboard():
-                event = asyncio.Event()
-                class SetupApplication:
-                    bot_data = {}
-                dashboard = DashboardServer(db, cfg, SetupApplication(), setup_event=event)
-                await dashboard.start()
-                print('Token setup mode: open http://127.0.0.1:' +
-                      str(os.environ.get('PORT') or os.environ.get('SIRCHATALOT_HEALTH_PORT') or '8090'))
-                try:
-                    await event.wait()
-                finally:
-                    await dashboard.stop()
-                    await db.close()
+            event = asyncio.Event()
+            early_dashboard.setup_event = event
+            print('Token setup mode: open http://127.0.0.1:' +
+                  str(os.environ.get('PORT') or os.environ.get('SIRCHATALOT_HEALTH_PORT') or '8090'))
             try:
-                current_loop.run_until_complete(setup_dashboard())
+                current_loop.run_until_complete(event.wait())
             except KeyboardInterrupt:
                 raise
+            finally:
+                try:
+                    current_loop.run_until_complete(early_dashboard.stop())
+                except Exception:
+                    pass
+                try:
+                    current_loop.run_until_complete(db.close())
+                except Exception:
+                    pass
             attempt = 0
             continue
         try:
             application = build_application(cfg, db, watchdog,
-                                            shared_bot_data=early_bot_data)
+                                            shared_bot_data=early_bot_data,
+                                            early_app=early_app,
+                                            dashboard=early_dashboard)
         except Exception:
             logger.exception('Could not build the application')
             print('Could not build the application, see the log', file=sys.stderr)
@@ -829,6 +832,16 @@ def run() -> None:
             print(f'Polling stopped with an error, restarting in {delay}s', file=sys.stderr)
             time.sleep(delay)
             continue
+        finally:
+            # PTB's post_shutdown normally stops the dashboard on this same
+            # loop; this safety net covers paths where run_polling returned
+            # without it (e.g. tests with a stub application) so the port is
+            # released before the next boot attempt.
+            if not current_loop.is_closed() and early_dashboard._runner is not None:
+                try:
+                    current_loop.run_until_complete(early_dashboard.stop())
+                except Exception:
+                    pass
 
         if not watchdog.restart_requested:
             logger.info('***** Bot stopped *****')
