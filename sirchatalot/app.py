@@ -536,6 +536,16 @@ def build_application(cfg: AppConfig, db: Database,
 
     async def post_init(application: Application) -> None:
         nonlocal mcp_manager, scheduler, learning_service
+        # Dashboard FIRST: Render's deploy health check needs the port
+        # listening within ~30-60s of process start. Previously the
+        # port only opened after db.connect() + apply_overrides() +
+        # load_overrides() (three cross-ocean Mongo round-trips), so a
+        # slow/throttled DB at boot made Render mark the deploy failed
+        # and roll back to the old version ("No open ports detected").
+        # Handlers that need services already tolerate services=None
+        # (they return "starting" errors), so opening the port early is
+        # safe; settings/services still come up right after.
+        await dashboard_server.start()
         await db.connect()
         # persisted dashboard settings must be applied before services exist
         await apply_overrides(cfg, db)
@@ -555,7 +565,6 @@ def build_application(cfg: AppConfig, db: Database,
         services.chat.groups = services.groups
         services.chat.center = services.commands
         application.bot_data['services'] = services
-        await dashboard_server.start()
         from sirchatalot.mcp_client import MCPManager
         from sirchatalot.tools import registry as tool_registry
         mcp_manager = MCPManager(db, tool_registry)
