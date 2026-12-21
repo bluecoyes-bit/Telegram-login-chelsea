@@ -152,6 +152,54 @@ async def test_prompt_preview_returns_only_valid_partial_settings(client, dashbo
     assert await db.get_setting('persona')
 
 
+async def test_prompt_preview_remembers_the_given_prompt(client, dashboard,
+                                                          monkeypatch):
+    '''The exact "Describe your bot once" instruction is persisted server-side
+    so the textarea shows it on every load, not just in the typing browser.'''
+    server, db, _ = dashboard
+    service = server._services()
+
+    class Result:
+        message = {'content': '{"patch":{"persona":{"name":"Aria"}}}'}
+
+    async def complete(*args, **kwargs):
+        return Result(), None
+
+    async def engine_for_user(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(service.registry, 'complete', complete)
+    monkeypatch.setattr(service.registry, 'engine_for_user', engine_for_user)
+
+    given = 'Bot name is Aria. Be warm and brief.'
+    status, preview = await jpost(client, '/api/persona/prompt-preview',
+                                  {'prompt': given}, headers=headers())
+    assert status == 200
+    assert preview['describe_prompt'] == given
+    assert await db.get_meta('persona_describe_prompt') == given
+
+    status, saved = await jget(client, '/api/persona')
+    assert status == 200
+    assert saved['describe_prompt'] == given
+    assert saved['describe_prompt_updated_at']
+
+    # Applying the prompt again via /api/persona keeps it, and an explicit
+    # clear (the Clear button) empties it server-side too.
+    status, saved = await jpost(client, '/api/persona',
+                                {'describe_prompt': given + ' (v2)'},
+                                headers=headers())
+    assert status == 200
+    assert saved['describe_prompt'] == given + ' (v2)'
+    status, saved = await jpost(client, '/api/persona',
+                                {'describe_prompt': ''}, headers=headers())
+    assert status == 200
+    assert saved['describe_prompt'] == ''
+    status, _ = await jpost(client, '/api/persona',
+                            {'describe_prompt': ['not', 'text']},
+                            headers=headers())
+    assert status == 400
+
+
 async def test_prompt_preview_retries_once_and_folds_quality(client, dashboard,
                                                              monkeypatch):
     '''Undecodable first output is retried; flattened quality is folded.'''

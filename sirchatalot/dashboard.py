@@ -48,6 +48,14 @@ logger = get_logger('dashboard')
 
 ADMIN_CHAT_USER_ID = -999        # reserved: never a real Telegram user id (negative = test/dashboard)
 OVERRIDES_KEY = 'dashboard_overrides'
+# The exact plain-language instruction submitted in the Behaviour screen's
+# "Describe your bot once" box. It used to live only in the browser's
+# localStorage, so the textarea came back empty on any other browser/device
+# (or after a cache clear) even though the generated settings were applied.
+# Persisting it server-side makes the box always show the given prompt.
+DESCRIBE_PROMPT_KEY = 'persona_describe_prompt'
+DESCRIBE_PROMPT_UPDATED_KEY = 'persona_describe_prompt_updated'
+DESCRIBE_PROMPT_MAX_CHARS = 20000
 DEFAULT_DASHBOARD_PATH = Path(__file__).resolve().parent.parent / 'web' / 'dashboard.html'
 LOG_PATH = './logs/sirchatalot.log'
 
@@ -4818,6 +4826,16 @@ class DashboardServer:
 
     # ---- persona / behaviour / learning / personal chat ----
 
+    async def _get_describe_prompt(self) -> str:
+        return str(await self.db.get_meta(DESCRIBE_PROMPT_KEY) or '')
+
+    async def _save_describe_prompt(self, prompt: str) -> str:
+        text = str(prompt or '')[:DESCRIBE_PROMPT_MAX_CHARS]
+        await self.db.set_meta(DESCRIBE_PROMPT_KEY, text)
+        await self.db.set_meta(
+            DESCRIBE_PROMPT_UPDATED_KEY, datetime.now(timezone.utc).isoformat())
+        return text
+
     async def _persona_payload(self) -> dict:
         store = self._persona_store()
         return {
@@ -4825,6 +4843,11 @@ class DashboardServer:
             'behaviour': await store.get_behaviour(),
             'learning': await store.get_learning(),
             'personal': await store.get_personal(),
+            # Last prompt given in "Describe your bot once" — rendered back
+            # into that textarea on every load (see renderBehaviour).
+            'describe_prompt': await self._get_describe_prompt(),
+            'describe_prompt_updated_at': str(
+                await self.db.get_meta(DESCRIBE_PROMPT_UPDATED_KEY) or ''),
             'defaults': {
                 'persona': DEFAULT_PERSONA,
                 'behaviour': DEFAULT_BEHAVIOUR,
@@ -4838,6 +4861,13 @@ class DashboardServer:
         if request.method == 'GET':
             return self._ok(**await self._persona_payload())
         body = await self._json(request)
+        if 'describe_prompt' in body:
+            # The Behaviour screen sends the exact instruction it applied (or
+            # '' when the operator explicitly clears the box) so the textarea
+            # can always show what prompt was given.
+            if not isinstance(body['describe_prompt'], str):
+                return self._fail('describe_prompt must be text')
+            await self._save_describe_prompt(body['describe_prompt'])
         if isinstance(body.get('persona'), dict):
             store = self._persona_store()
             old_styles = (await store.get_persona()).get('styles') or {}
@@ -5252,7 +5282,16 @@ class DashboardServer:
                 available = set(configured_styles) | new_styles
                 if style not in available and style not in (None, ''):
                     raise ValueError('Unknown response style')
-            return self._ok(patch=clean)
+            # Remember the exact instruction the operator gave, server-side,
+            # so "Describe your bot once" shows it on every later load —
+            # not only in the browser that happened to type it. A failed
+            # save must not fail the preview itself.
+            try:
+                saved_prompt = await self._save_describe_prompt(prompt)
+            except Exception:
+                logger.warning('Could not persist describe prompt', exc_info=True)
+                saved_prompt = prompt
+            return self._ok(patch=clean, describe_prompt=saved_prompt)
         except Exception as exc:
             logger.warning('Persona prompt preview failed: %s', exc)
             return self._fail('Could not generate valid settings; try a clearer prompt', 502)

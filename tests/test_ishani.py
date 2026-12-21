@@ -5280,6 +5280,10 @@ def test_prompt_setup_has_complete_example_and_sliders():
     assert 'PROMPT_KEY' in html
     assert 'localStorage.setItem(PROMPT_KEY' in html
     assert 'localStorage.getItem(PROMPT_KEY' in html
+    # the given prompt is also persisted server-side and shown back in the box
+    assert 'd.describe_prompt' in html
+    assert '{describe_prompt:givenPrompt}' in html
+    assert "{describe_prompt:''}" in html
     assert 'Update</button>' in html
     assert 'GENERATE PREVIEW' not in html
     for marker in ('data-act="group-member"', 'data-act="group-message"',

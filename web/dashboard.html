@@ -4063,6 +4063,11 @@ async function renderBehaviour(){
   await ensurePersona();
   const d=state.persona||{},p=d.persona||{},beh=d.behaviour||{},q=beh.quality||{},learn=d.learning||{},per=d.personal||{},b=state.behaviour||{},chat=b.chat||{};
   let draft='';try{draft=localStorage.getItem(PROMPT_KEY)||''}catch(e){}
+  // Always show the prompt that was given: prefer this browser's unsaved
+  // draft, otherwise fall back to the server-saved instruction (which is
+  // what survives on other browsers/devices and after cache clears).
+  const serverPrompt=String(d.describe_prompt||'');
+  if(!draft.trim()&&serverPrompt){draft=serverPrompt;savePromptDraft(serverPrompt);}
   $('#view').innerHTML=`
   <section class="card" style="margin-bottom:14px">
     <div class="card-h"><div class="ci">${icon('i-spark')}</div><div><h2>Describe your bot once</h2><p>Paste plain-language instructions — AI turns them into every setting below.</p></div><div class="right"><span class="badge violet">Smart setup</span></div></div>
@@ -4723,7 +4728,7 @@ async function handleAction(act,el){
     case 'rag-search':return ragSearch();
     case 'rag-config':return ragSaveConfig();
     case 'prompt-example':$('#promptConfigInput').value=COMPLETE_PROMPT_EXAMPLE;savePromptDraft(COMPLETE_PROMPT_EXAMPLE);toast('Example loaded — replace every [bracketed] value');return;
-    case 'prompt-clear':$('#promptConfigInput').value='';savePromptDraft('');$('#promptReview').style.display='none';return;
+    case 'prompt-clear':$('#promptConfigInput').value='';savePromptDraft('');$('#promptReview').style.display='none';try{await post('/api/persona',{describe_prompt:''})}catch(e){}return;
     case 'prompt-generate':return generatePromptPatch(el);
     case 'prompt-apply':return applyPromptPatch();
     case 'profile-decode':{
@@ -4838,7 +4843,11 @@ async function applyPromptPatch(){
   let patch;
   try{patch=JSON.parse($('#promptConfigPreview').value)}catch(e){return toast('Preview is not valid JSON',true)}
   patch=patch.patch&&typeof patch.patch==='object'?patch.patch:patch;
+  const givenPrompt=($('#promptConfigInput')?.value||'').trim();
   try{
+    // Persist the exact instruction server-side so the textarea always
+    // shows what prompt was given, on any browser/device.
+    if(givenPrompt){savePromptDraft(givenPrompt);await post('/api/persona',{describe_prompt:givenPrompt});}
     if(patch.persona)await post('/api/persona',{persona:patch.persona});
     if(patch.groups)await post('/api/groups',{global:true,settings:patch.groups});
     if(patch.behaviour)await post('/api/persona',{behaviour:patch.behaviour});
