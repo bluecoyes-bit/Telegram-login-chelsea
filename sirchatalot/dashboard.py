@@ -5002,11 +5002,20 @@ class DashboardServer:
             patch = None
             parse_error = None
             for _attempt in range(2):
-                result, _ = await services.registry.complete(ADMIN_CHAT_USER_ID, [
-                    {'role': 'system', 'content': schema},
-                    {'role': 'user', 'content': prompt},
-                ], primary=await services.registry.engine_for_user(ADMIN_CHAT_USER_ID),
-                   max_tokens=2048, stop=[chr(10) + '```'])
+                try:
+                    result, _ = await services.registry.complete(ADMIN_CHAT_USER_ID, [
+                        {'role': 'system', 'content': schema},
+                        {'role': 'user', 'content': prompt},
+                    ], primary=await services.registry.engine_for_user(ADMIN_CHAT_USER_ID),
+                       max_tokens=2048, stop=[chr(10) + '```'])
+                except Exception:
+                    # Transient endpoint blip (tunnel hiccup, cold model
+                    # load): one short retry before failing with a clear
+                    # unreachable-endpoint error below.
+                    if _attempt == 0:
+                        await asyncio.sleep(3)
+                        continue
+                    raise
                 raw = result.message.get('content') or ''
                 if isinstance(raw, list):
                     raw = ''.join(str(part.get('text') or '') if isinstance(part, dict) else str(part)
@@ -5294,6 +5303,18 @@ class DashboardServer:
             return self._ok(patch=clean, describe_prompt=saved_prompt)
         except Exception as exc:
             logger.warning('Persona prompt preview failed: %s', exc)
+            detail = str(exc).casefold()
+            if any(marker in detail for marker in (
+                    'all models failed', 'connection error', 'timed out',
+                    'timeout', 'getaddrinfo', 'name or service not known',
+                    'temporary failure in name resolution')):
+                # The model server itself is unreachable (e.g. the local
+                # LM Studio tunnel is down) — that is not a prompt problem,
+                # so say so instead of asking for a "clearer prompt".
+                return self._fail(
+                    'Model endpoint unreachable. Check that the model '
+                    'server (local LM Studio) and its tunnel are running, '
+                    'then click Update again.', 502)
             return self._fail('Could not generate valid settings; try a clearer prompt', 502)
 
     # ---- groups ----

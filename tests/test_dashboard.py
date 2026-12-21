@@ -200,6 +200,58 @@ async def test_prompt_preview_remembers_the_given_prompt(client, dashboard,
     assert status == 400
 
 
+async def test_prompt_preview_retries_transient_connection_error(
+        client, dashboard, monkeypatch):
+    '''A blip from the model endpoint is retried once before failing.'''
+    server, _, _ = dashboard
+    service = server._services()
+    calls = []
+
+    class Result:
+        message = {'content': '{"patch":{"persona":{"name":"Aria"}}}'}
+
+    async def complete(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError('All models failed (local): Connection error.')
+        return Result(), None
+
+    async def engine_for_user(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(service.registry, 'complete', complete)
+    monkeypatch.setattr(service.registry, 'engine_for_user', engine_for_user)
+    status, preview = await jpost(client, '/api/persona/prompt-preview',
+                                  {'prompt': 'Bot name is Aria.'},
+                                  headers=headers())
+    assert status == 200
+    assert preview['patch']['persona']['name'] == 'Aria'
+    assert len(calls) == 2
+
+
+async def test_prompt_preview_reports_unreachable_model_endpoint(
+        client, dashboard, monkeypatch):
+    '''A dead model endpoint (LM Studio tunnel down) gets a clear 502,
+    not the generic "try a clearer prompt" message.'''
+    server, _, _ = dashboard
+    service = server._services()
+
+    async def complete(*args, **kwargs):
+        raise RuntimeError('All models failed (local): Connection error.')
+
+    async def engine_for_user(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(service.registry, 'complete', complete)
+    monkeypatch.setattr(service.registry, 'engine_for_user', engine_for_user)
+    status, preview = await jpost(client, '/api/persona/prompt-preview',
+                                  {'prompt': 'Bot name is Aria.'},
+                                  headers=headers())
+    assert status == 502
+    assert 'unreachable' in preview['error']
+    assert 'clearer prompt' not in preview['error']
+
+
 async def test_prompt_preview_retries_once_and_folds_quality(client, dashboard,
                                                              monkeypatch):
     '''Undecodable first output is retried; flattened quality is folded.'''
