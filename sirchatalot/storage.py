@@ -19,12 +19,12 @@ from xml.etree import ElementTree
 
 import aiohttp
 
-from sirchatalot.db import _decrypt_value, _encrypt_value
+from sirchatalot.db import _decrypt_value, _encrypt_value, secret_unreadable
 from sirchatalot.logging_setup import get_logger
 
 logger = get_logger('storage')
 
-DEFAULT_ENDPOINT = 'https://s3.filebase.io'
+DEFAULT_ENDPOINT = 'https://s3.filebase.com'
 DEFAULT_REGION = 'auto'
 DEFAULT_BUCKET = 'sirchatalot-media'
 SETTINGS_KEY = 'media_storage'
@@ -234,15 +234,21 @@ def public_settings(stored: dict | None) -> dict:
     stored = stored or {}
     secret = stored.get('secret_access_key') or ''
     plain_secret = _decrypt_value(secret) if secret else ''
+    unreadable = secret_unreadable(secret)
     return {
         'configured': bool(stored.get('access_key_id') and secret),
+        # The saved secret cannot be decrypted (encryption key rotated):
+        # every storage call will fail until the operator re-enters it.
+        # Never present the ciphertext tail as if it were the secret tail.
+        'secret_unreadable': unreadable,
         'endpoint': stored.get('endpoint') or DEFAULT_ENDPOINT,
         'region': stored.get('region') or DEFAULT_REGION,
         'bucket': stored.get('bucket') or '',
         'prefix': stored.get('prefix') or '',
         'access_key_id': stored.get('access_key_id') or '',
         'secret_access_key_set': bool(secret),
-        'secret_access_key_masked': ('••••••••' + plain_secret[-4:]) if plain_secret else '',
+        'secret_access_key_masked': (
+            '' if unreadable else ('••••••••' + plain_secret[-4:]) if plain_secret else ''),
     }
 
 

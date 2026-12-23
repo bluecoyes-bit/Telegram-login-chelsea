@@ -4223,7 +4223,7 @@ async def test_broadcast_expired_staged_media_fails_clearly(api, db):
         'group_ids': ['-1006067128187']})
     body = await resp.json()
     assert resp.status == 400
-    assert 'expired' in body['error']
+    assert 'not found' in body['error']
 
     from sirchatalot.broadcasts import BroadcastService
     center, persona, groups, cfg = make_center(db)
@@ -4757,7 +4757,7 @@ async def test_broadcast_stream_endpoint(api):
         'kind': 'photo', 'text': 'x', 'media_token': 'deadbeefdeadbeef',
         'group_ids': ['-100']})
     assert bad.status == 400
-    assert 'expired' in (await bad.json())['error']
+    assert 'not found' in (await bad.json())['error']
 
 
 def test_broadcast_sidebar_section_present():

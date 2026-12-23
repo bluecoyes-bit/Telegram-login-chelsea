@@ -36,6 +36,14 @@ COMMON_USER = 'common'
 
 # Encryption for sensitive MCP server fields (headers, env vars with tokens)
 _ENCRYPTION_KEY: bytes | None = None
+# Stable per-database key generated once and stored in Mongo meta. The
+# env/URI-derived key above changes whenever MONGODB_URI is rotated, which
+# silently bricked every previously encrypted secret (live: the Filebase
+# secret became undecryptable ciphertext and every S3 call returned 403).
+# New encryptions use this persistent key; decryption still tries the
+# legacy derived key so older values stay readable.
+_PERSISTENT_KEY: bytes | None = None
+PERSISTENT_KEY_META = 'sirchatalot_encryption_key'
 _ENCRYPTION_SALT = b'sirchatalot-mcp-salt-v1'
 
 
@@ -57,17 +65,21 @@ def _get_encryption_key() -> bytes:
     return _ENCRYPTION_KEY
 
 
+def _fernet(raw_key: bytes):
+    import base64
+
+    from cryptography.fernet import Fernet
+
+    return Fernet(base64.urlsafe_b64encode(raw_key))
+
+
 def _encrypt_value(value: str) -> str:
     '''Encrypt a sensitive string value. Returns base64 encoded ciphertext.'''
     if not value:
         return value
     try:
-        from cryptography.fernet import Fernet
-        import base64
-        key = _get_encryption_key()
-        fernet_key = base64.urlsafe_b64encode(key)
-        f = Fernet(fernet_key)
-        return f.encrypt(value.encode()).decode()
+        return _fernet(_PERSISTENT_KEY or _get_encryption_key()).encrypt(
+            value.encode()).decode()
     except Exception:
         logger.warning('Encryption failed, storing value unencrypted')
         return value
@@ -78,14 +90,37 @@ def _decrypt_value(value: str) -> str:
     if not value:
         return value
     try:
-        from cryptography.fernet import Fernet
-        import base64
-        key = _get_encryption_key()
-        fernet_key = base64.urlsafe_b64encode(key)
-        f = Fernet(fernet_key)
-        return f.decrypt(value.encode()).decode()
+        from cryptography.fernet import InvalidToken
     except Exception:
         return value
+    candidates = []
+    if _PERSISTENT_KEY is not None:
+        candidates.append(_PERSISTENT_KEY)
+    try:
+        legacy = _get_encryption_key()
+    except Exception:
+        legacy = None
+    if legacy is not None and legacy not in candidates:
+        candidates.append(legacy)
+    for raw_key in candidates:
+        try:
+            return _fernet(raw_key).decrypt(value.encode()).decode()
+        except InvalidToken:
+            continue
+        except Exception:
+            break
+    if value.startswith('gAAAAA'):
+        # Looks like a Fernet token but no candidate key opens it: the
+        # stored secret is unreadable (e.g. encrypted under a rotated
+        # Mongo URI) and must be re-entered. Never fail silently.
+        logger.warning('Stored encrypted value is unreadable '
+                       '(encryption key changed); it must be re-entered')
+    return value
+
+
+def secret_unreadable(stored: str) -> bool:
+    '''True when a stored secret looks encrypted but cannot be decrypted.'''
+    return bool(stored) and stored.startswith('gAAAAA') and _decrypt_value(stored) == stored
 
 
 def _redact_secrets(obj: dict, secret_keys: set[str] | None = None) -> dict:
@@ -237,8 +272,35 @@ class Database:
         self._setting_cache.clear()
         self._scheduled_cache = None
         await self._ensure_indexes()
+        await self._load_persistent_encryption_key()
         logger.info('MongoDB connected (database=%s, prefix=%s)',
                     self.db_name, self.prefix)
+
+    async def _load_persistent_encryption_key(self) -> None:
+        '''Load (or generate once) the stable encryption key from meta.
+
+        Stored values encrypted before this existed stay readable via the
+        legacy URI/env-derived key fallback in _decrypt_value.'''
+        global _PERSISTENT_KEY
+        if _PERSISTENT_KEY is not None:
+            return
+        try:
+            import base64
+            import secrets as _secrets
+
+            raw = await self.get_meta(PERSISTENT_KEY_META)
+            if raw:
+                try:
+                    _PERSISTENT_KEY = base64.urlsafe_b64decode(raw.encode())
+                    return
+                except Exception:
+                    logger.warning('Stored persistent encryption key is invalid; regenerating')
+            _PERSISTENT_KEY = _secrets.token_bytes(32)
+            await self.set_meta(
+                PERSISTENT_KEY_META,
+                base64.urlsafe_b64encode(_PERSISTENT_KEY).decode())
+        except Exception:
+            logger.warning('Could not load persistent encryption key', exc_info=True)
 
     async def close(self) -> None:
         if self._client is not None:
@@ -917,15 +979,22 @@ class Database:
         if client is not None:
             import mimetypes
             key = f'documents/{owner}/{filename}'
-            await client.put_object(
-                key, data,
-                content_type or mimetypes.guess_type(filename)[0]
-                or 'application/octet-stream')
-            blob_id = f's3:{client.bucket}/{key}'
-            if register:
-                await self._upsert_rag_document(owner, filename,
-                                                blob_id=blob_id, source=source)
-            return blob_id
+            try:
+                await client.put_object(
+                    key, data,
+                    content_type or mimetypes.guess_type(filename)[0]
+                    or 'application/octet-stream')
+                blob_id = f's3:{client.bucket}/{key}'
+                if register:
+                    await self._upsert_rag_document(owner, filename,
+                                                    blob_id=blob_id, source=source)
+                return blob_id
+            except Exception:
+                # Broken/revoked storage credentials must not break uploads:
+                # fall back to GridFS so the document is still stored.
+                logger.warning('Media storage put failed for %s/%s; falling '
+                               'back to MongoDB GridFS', owner, filename,
+                               exc_info=True)
         file_id = await self._bucket.upload_from_stream(
             filename, data,
             metadata={'owner': owner, 'filename': filename,

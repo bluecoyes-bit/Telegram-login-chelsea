@@ -679,13 +679,30 @@ class ScheduleService:
             logger.debug('Could not load broadcast template %s', template_id,
                          exc_info=True)
             return ''
-        if not doc or not doc.get('media_data'):
+        if not doc or not (doc.get('media_data') or doc.get('media_key')):
             return ''
-        import base64 as _b64
-        try:
-            raw = _b64.b64decode(str(doc['media_data']))
-        except Exception:
-            return ''
+        raw = None
+        if doc.get('media_key'):
+            # New templates keep media in Filebase; fetch it there first.
+            try:
+                from sirchatalot.storage import load_client
+
+                client = await load_client(self.db)
+                if client is not None:
+                    bucket = doc.get('media_bucket') or client.bucket
+                    raw = await client.for_bucket(bucket).get_object(
+                        doc['media_key'])
+            except Exception:
+                logger.debug('Could not load template media from storage',
+                             exc_info=True)
+        if not raw and doc.get('media_data'):
+            # Legacy templates stored the bytes as base64 in Mongo.
+            import base64 as _b64
+
+            try:
+                raw = _b64.b64decode(str(doc['media_data']))
+            except Exception:
+                return ''
         if not raw:
             return ''
         kind = str(doc.get('kind') or entry.get('template_kind') or 'photo')

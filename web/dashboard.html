@@ -1971,18 +1971,23 @@ function syncStorageSecret(st){
   const s=$('#fbSecret');
   if(s){
     s.value='';
-    s.placeholder=st.secret_access_key_set
-      ? 'Saved secret •••• — leave blank to keep'
-      : 'Paste the secret access key';
+    s.placeholder=st.secret_unreadable
+      ? 'Saved secret is UNREADABLE — paste the Filebase secret again and Save'
+      : st.secret_access_key_set
+        ? 'Saved secret •••• — leave blank to keep'
+        : 'Paste the secret access key';
   }
   const badge=$('#fbSecretBadge');
-  if(badge)badge.style.display=st.secret_access_key_set?'':'none';
+  if(badge){
+    badge.style.display=st.secret_access_key_set?'':'none';
+    badge.textContent=st.secret_unreadable?'secret unreadable — re-enter it':'secret saved';
+  }
 }
 async function loadStorageSettings(){
   try{
     const d=await api('/api/storage'),st=d.storage||{};
     const set=(id,v)=>{const el=$(id);if(el&&v!=null)el.value=v};
-    set('#fbEndpoint',st.endpoint||'https://s3.filebase.io');
+    set('#fbEndpoint',st.endpoint||'https://s3.filebase.com');
     set('#fbRegion',st.region||'auto');
     set('#fbBucket',st.bucket||'');
     set('#fbPrefix',st.prefix||'');

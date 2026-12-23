@@ -1184,6 +1184,13 @@ class DashboardServer:
     GENERATED_IMAGES = 'generated_images'
     CAMPAIGNS = 'campaigns'
     BROADCAST_TEMPLATES = 'broadcast_templates'
+    # Persistent staging for broadcast uploads / generated images. Tokens
+    # used to live only in RAM, so any bot restart (or the 30-minute cache
+    # sweep) made the next broadcast fail with "Staged media expired".
+    # Bytes now go to Filebase first (GridFS fallback) with a Mongo registry
+    # doc, so tokens survive restarts for up to STAGED_TTL_DAYS.
+    STAGED_MEDIA = 'media_staging'
+    STAGED_TTL_DAYS = 7
     # Campaign Studio pipeline phases, in execution order.
     CAMPAIGN_PHASES = ('understand', 'research', 'text', 'visual',
                        'image', 'compile')
@@ -2411,24 +2418,8 @@ class DashboardServer:
         filename = str((doc or {}).get('image_name') or 'generated-image') \
             .rsplit('/', 1)[-1]
         kind = 'photo' if ctype.startswith('image/') else 'document'
-        now = time.monotonic()
-        for key, item in list(self._broadcast_media.items()):
-            if now - item.get('ts', now) > 1800:
-                self._broadcast_media.pop(key, None)
-        total = sum(len(item.get('data') or b'')
-                    for item in self._broadcast_media.values())
-        while self._broadcast_media and (
-                len(self._broadcast_media) >= 40
-                or total + len(data) > 96 * 1024 * 1024):
-            key = next(iter(self._broadcast_media))
-            total -= len(self._broadcast_media[key].get('data') or b'')
-            self._broadcast_media.pop(key, None)
-        token = secrets.token_hex(12)
-        self._broadcast_media[token] = {
-            'data': data, 'filename': filename,
-            'content_type': ctype, 'kind': kind, 'ts': now}
-        return self._ok(media_token=token, filename=filename,
-                        content_type=ctype, kind=kind, size=len(data))
+        return self._ok(**await self._stage_broadcast_data(
+            data, filename, ctype, kind=kind))
 
     async def chat_upload(self, request):
         body = await self._json(request)
@@ -3370,15 +3361,38 @@ class DashboardServer:
     def _company_logo_url(stamp=None) -> str:
         return f'/api/company-logo/bytes?v={stamp or int(time.time() * 1000)}'
 
-    async def company_logo_info(self, request):
+    async def _company_logo_raw(self):
+        '''Saved company logo bytes from Filebase (preferred) or the legacy
+        Mongo base64 meta copy. Returns (raw|None, filename, content_type).'''
+        name = await self.db.get_meta('campaign_logo_name') or 'logo.png'
+        ctype = await self.db.get_meta('campaign_logo_type') or ''
+        key = (await self.db.get_meta('campaign_logo_key') or '').strip()
+        if key:
+            try:
+                client = await self._media_storage_client()
+                bucket = (await self.db.get_meta('campaign_logo_bucket') or '') \
+                    or getattr(client, 'bucket', '')
+                raw = await client.for_bucket(bucket).get_object(key)
+                if raw:
+                    return raw, name, ctype
+            except Exception:
+                logger.debug('Could not fetch company logo from storage',
+                             exc_info=True)
         data = (await self.db.get_meta('campaign_logo_data') or '').strip()
-        if not data:
+        if data:
+            try:
+                return base64.b64decode(data), name, ctype
+            except Exception:
+                return None, name, ctype
+        return None, name, ctype
+
+    async def company_logo_info(self, request):
+        raw, name, ctype = await self._company_logo_raw()
+        if raw is None:
             return self._ok(saved=False, filename='', logo_url='')
         stamp = await self.db.get_meta('campaign_logo_updated') or ''
         return self._ok(
-            saved=True,
-            filename=await self.db.get_meta('campaign_logo_name') or 'logo.png',
-            content_type=await self.db.get_meta('campaign_logo_type') or '',
+            saved=True, filename=name, content_type=ctype,
             logo_url=self._company_logo_url(stamp))
 
     async def company_logo_save(self, request):
@@ -3390,28 +3404,46 @@ class DashboardServer:
         if not upload:
             return self._fail('Choose a company logo file first')
         stamp = str(int(time.time() * 1000))
-        await self.db.set_meta('campaign_logo_data', upload['data'])
-        await self.db.set_meta('campaign_logo_name', upload['filename'] or 'logo.png')
-        await self.db.set_meta('campaign_logo_type', upload['content_type'])
+        filename = upload['filename'] or 'logo.png'
+        ctype = upload['content_type']
+        stored_filebase = False
+        try:
+            client = await self._media_storage_client()
+            if client is not None and getattr(client, 'configured', False) \
+                    and getattr(client, 'bucket', ''):
+                key = f'company/logo-{stamp}-{filename}'
+                await client.put_object(
+                    key, base64.b64decode(upload['data']),
+                    ctype or 'application/octet-stream')
+                await self.db.set_meta('campaign_logo_key', key)
+                await self.db.set_meta('campaign_logo_bucket', client.bucket)
+                await self.db.set_meta('campaign_logo_storage', 'filebase')
+                await self.db.set_meta('campaign_logo_data', '')
+                stored_filebase = True
+        except Exception:
+            logger.warning('Filebase company logo put failed; keeping the '
+                           'Mongo copy', exc_info=True)
+        if not stored_filebase:
+            await self.db.set_meta('campaign_logo_data', upload['data'])
+            await self.db.set_meta('campaign_logo_key', '')
+            await self.db.set_meta('campaign_logo_bucket', '')
+            await self.db.set_meta('campaign_logo_storage', 'mongodb')
+        await self.db.set_meta('campaign_logo_name', filename)
+        await self.db.set_meta('campaign_logo_type', ctype)
         await self.db.set_meta('campaign_logo_updated', stamp)
         return self._ok(saved=True, filename=upload['filename'] or 'logo.png',
                        content_type=upload['content_type'],
                        logo_url=self._company_logo_url(stamp))
 
     async def company_logo_bytes(self, request):
-        data = (await self.db.get_meta('campaign_logo_data') or '').strip()
-        if not data:
+        raw, _name, ctype = await self._company_logo_raw()
+        if not raw:
             return self._fail('No company logo saved', 404)
-        try:
-            raw = base64.b64decode(data)
-        except Exception:
-            return self._fail('No company logo saved', 404)
-        ctype = await self.db.get_meta('campaign_logo_type') or 'image/png'
         cleaned = self._campaign_logo_png_bytes(raw)
         if cleaned is not None:
             raw, ctype = cleaned, 'image/png'
-        return web.Response(body=raw, content_type=ctype,
-                            headers={'Cache-Control': 'no-store'})
+        return web.Response(body=raw, content_type=ctype or 'image/png',
+                            headers={'Cache-Control': 'private, max-age=300'})
 
     async def campaigns_create(self, request):
         body = await self._json(request)
@@ -3427,14 +3459,12 @@ class DashboardServer:
             return self._fail(str(exc))
         # Reuse the configured logo if none was uploaded with this campaign.
         if logo is None:
-            meta_logo = (await self.db.get_meta('campaign_logo_data') or '').strip()
-            if meta_logo:
-                meta_name = await self.db.get_meta('campaign_logo_name') or 'logo.png'
-                meta_type = await self.db.get_meta('campaign_logo_type') or ''
+            logo_raw, meta_name, meta_type = await self._company_logo_raw()
+            if logo_raw:
                 try:
                     logo = self._campaign_decode_upload(
                         {'filename': meta_name, 'content_type': meta_type,
-                         'data': meta_logo}, 'Logo')
+                         'data': base64.b64encode(logo_raw).decode()}, 'Logo')
                 except RuntimeError:
                     logo = None
         now = datetime.now(timezone.utc)
@@ -3816,14 +3846,165 @@ class DashboardServer:
         except Exception:
             return data, ctype
 
-    def _stage_broadcast_data(self, data, filename, ctype) -> dict:
-        '''Stage bytes for the broadcast composer (same in-memory token
-        flow as images_stage: the sender picks the token up by name).'''
-        kind = 'photo' if str(ctype or '').startswith('image/') else 'document'
+    def _staged_coll(self):
+        return self.db.collection(self.STAGED_MEDIA)
+
+    async def _persist_staged_media(self, area: str, token: str, data: bytes,
+                                    filename: str, ctype: str, kind: str) -> str:
+        '''Persist staged bytes so the token survives restarts: Filebase
+        first, Mongo GridFS fallback. Returns the storage used
+        ('filebase' | 'gridfs' | 'memory').'''
+        await self._cleanup_stale_staged()
+        doc = {'_id': f'{area}:{token}', 'area': area, 'token': token,
+               'filename': filename, 'content_type': ctype or '',
+               'kind': kind, 'size': len(data),
+               'created_at': datetime.now(timezone.utc)}
+        client = None
+        try:
+            client = await self._media_storage_client()
+        except Exception:
+            logger.debug('Media storage client unavailable for staging',
+                         exc_info=True)
+        if client is not None and getattr(client, 'configured', False) \
+                and getattr(client, 'bucket', ''):
+            key = f'{area}/{token}/{filename}'
+            try:
+                await client.put_object(key, data, ctype or 'application/octet-stream')
+                doc.update({'storage': 'filebase', 'bucket': client.bucket,
+                            'key': key})
+                await self._staged_coll().update_one(
+                    {'_id': doc['_id']}, {'$set': doc}, upsert=True)
+                return 'filebase'
+            except Exception:
+                logger.warning('Filebase staging put failed for %s; '
+                               'falling back to MongoDB GridFS', token,
+                               exc_info=True)
+        gridfs_name = f'{area}-{token}'
+        try:
+            await self.db.put_document(
+                'broadcast-staged', gridfs_name, data,
+                content_type=ctype or None, source='broadcast-staged',
+                replace=True, register=False)
+            doc.update({'storage': 'gridfs', 'gridfs_name': gridfs_name})
+            await self._staged_coll().update_one(
+                {'_id': doc['_id']}, {'$set': doc}, upsert=True)
+            return 'gridfs'
+        except Exception:
+            logger.warning('Persistent staging failed for %s; token will '
+                           'live in memory only', token, exc_info=True)
+            return 'memory'
+
+    async def _load_staged_media(self, area: str, token: str) -> dict | None:
+        '''Load persisted staged bytes (Filebase or GridFS) by token.'''
+        if not token:
+            return None
+        try:
+            doc = await self._staged_coll().find_one({'_id': f'{area}:{token}'})
+        except Exception:
+            logger.debug('Could not load staged media registry', exc_info=True)
+            return None
+        if not doc:
+            return None
+        created = doc.get('created_at')
+        try:
+            age_days = (datetime.now(timezone.utc) - created).days \
+                if isinstance(created, datetime) else 0
+        except Exception:
+            age_days = 0
+        if age_days > self.STAGED_TTL_DAYS:
+            await self._delete_staged_media(area, token)
+            return None
+        data = None
+        if doc.get('storage') == 'filebase' and doc.get('key'):
+            try:
+                client = await self._media_storage_client()
+                bucket = doc.get('bucket') or getattr(client, 'bucket', '')
+                data = await client.for_bucket(bucket).get_object(doc['key'])
+            except Exception:
+                logger.warning('Filebase staged fetch failed for %s', token,
+                               exc_info=True)
+        if data is None and doc.get('storage') == 'gridfs':
+            try:
+                data = await self.db.get_document(
+                    'broadcast-staged', doc.get('gridfs_name') or f'{area}-{token}')
+            except Exception:
+                logger.debug('GridFS staged fetch failed', exc_info=True)
+        if not data:
+            return None
+        return {'data': data, 'filename': doc.get('filename') or 'media',
+                'content_type': doc.get('content_type') or '',
+                'kind': doc.get('kind') or 'photo'}
+
+    async def _delete_staged_media(self, area: str, token: str) -> None:
+        if not token:
+            return
+        try:
+            doc = await self._staged_coll().find_one(
+                {'_id': f'{area}:{token}'})
+            await self._staged_coll().delete_one({'_id': f'{area}:{token}'})
+        except Exception:
+            return
+        if not doc:
+            return
+        try:
+            if doc.get('storage') == 'filebase' and doc.get('key'):
+                client = await self._media_storage_client()
+                bucket = doc.get('bucket') or getattr(client, 'bucket', '')
+                await client.for_bucket(bucket).delete_object(doc['key'])
+            elif doc.get('storage') == 'gridfs':
+                await self.db.delete_document(
+                    'broadcast-staged',
+                    doc.get('gridfs_name') or f'{area}-{token}')
+        except Exception:
+            logger.debug('Could not delete persisted staged media %s', token,
+                         exc_info=True)
+
+    async def _cleanup_stale_staged(self) -> None:
+        '''Drop persisted staged media older than the TTL (best effort).'''
+        try:
+            from datetime import timedelta
+
+            cutoff = datetime.now(timezone.utc) - timedelta(days=self.STAGED_TTL_DAYS)
+            stale = [doc async for doc in self._staged_coll().find(
+                {'created_at': {'$lt': cutoff}}).limit(50)]
+        except Exception:
+            return
+        for doc in stale:
+            await self._delete_staged_media(
+                str(doc.get('area') or ''), str(doc.get('token') or ''))
+
+    async def _resolve_staged_media(self, token: str) -> dict | None:
+        '''Broadcast upload bytes: RAM first, then persisted storage.'''
+        if not token:
+            return None
+        item = self._broadcast_media.get(token)
+        if item is not None and item.get('data') is not None:
+            return item
+        loaded = await self._load_staged_media('broadcast-staged', token)
+        if loaded is not None:
+            self._broadcast_media[token] = {**loaded, 'ts': time.monotonic()}
+        return loaded
+
+    async def _resolve_ai_image(self, token: str) -> bytes | None:
+        '''Generated-image bytes: RAM first, then persisted storage.'''
+        if not token:
+            return None
+        raw = self._ai_images.get(token)
+        if raw:
+            return raw
+        loaded = await self._load_staged_media('ai-images', token)
+        if loaded is not None and loaded.get('data'):
+            self._ai_images[token] = loaded['data']
+            return loaded['data']
+        return None
+
+    async def _stage_broadcast_data(self, data, filename, ctype, kind=None) -> dict:
+        '''Stage bytes for the broadcast composer and persist them so the
+        token survives bot restarts (Filebase first, GridFS fallback). The
+        RAM cache is only a fast path now; eviction never loses media.'''
+        kind = kind or ('photo' if str(ctype or '').startswith('image/')
+                        else 'document')
         now = time.monotonic()
-        for key, item in list(self._broadcast_media.items()):
-            if now - item.get('ts', now) > 1800:
-                self._broadcast_media.pop(key, None)
         total = sum(len(item.get('data') or b'')
                     for item in self._broadcast_media.values())
         while self._broadcast_media and (
@@ -3836,8 +4017,58 @@ class DashboardServer:
         self._broadcast_media[token] = {
             'data': data, 'filename': filename,
             'content_type': ctype, 'kind': kind, 'ts': now}
+        storage = await self._persist_staged_media(
+            'broadcast-staged', token, data, filename, ctype or '', kind)
         return {'media_token': token, 'filename': filename,
-                'content_type': ctype, 'kind': kind, 'size': len(data)}
+                'content_type': ctype, 'kind': kind, 'size': len(data),
+                'storage': storage}
+
+    async def _campaign_snap_image_bytes(self, snap: dict):
+        '''Final campaign image bytes from Filebase (migrated) or the legacy
+        base64 copy in the document. Returns (bytes, content_type) | None.'''
+        if not snap:
+            return None
+        if snap.get('image_key'):
+            try:
+                client = await self._media_storage_client()
+                bucket = snap.get('image_bucket') or getattr(client, 'bucket', '')
+                raw = await client.for_bucket(bucket).get_object(snap['image_key'])
+                if raw:
+                    return raw, snap.get('image_type') or 'image/png'
+            except Exception:
+                logger.debug('Could not fetch campaign image from storage',
+                             exc_info=True)
+        if snap.get('image_data'):
+            try:
+                raw = base64.b64decode(snap['image_data'])
+            except Exception:
+                return None
+            if raw:
+                return raw, snap.get('image_type') or 'image/png'
+        return None
+
+    async def _maybe_migrate_campaign_image(self, cid: str, final: dict,
+                                            raw: bytes, ctype: str) -> None:
+        '''Move a legacy base64 campaign image to Filebase (best effort).'''
+        if not cid or not raw or (final or {}).get('image_key'):
+            return
+        try:
+            client = await self._media_storage_client()
+            if client is None or not getattr(client, 'configured', False) \
+                    or not getattr(client, 'bucket', ''):
+                return
+            ext = {'image/png': '.png', 'image/jpeg': '.jpg',
+                   'image/webp': '.webp'}.get(str(ctype or '').casefold(), '.png')
+            key = f'campaigns/{cid}/image{ext}'
+            await client.put_object(key, raw, ctype or 'image/png')
+            await self._campaigns_coll().update_one(
+                {'_id': str(cid)},
+                {'$set': {'final.image_key': key,
+                          'final.image_bucket': client.bucket,
+                          'final.image_storage': 'filebase',
+                          'final.image_data': ''}})
+        except Exception:
+            logger.debug('Campaign image migration skipped', exc_info=True)
 
     async def campaigns_image_stage(self, request):
         '''Stage a campaign's final image (generated or uploaded) for the
@@ -3849,11 +4080,11 @@ class DashboardServer:
             # Broadcasting uses the approved version when one exists.
             snap = {**final, **doc['approved_snapshot']}
         try:
-            if snap.get('image_source') == 'upload' and snap.get('image_data'):
-                data = base64.b64decode(snap['image_data'])
+            fetched = await self._campaign_snap_image_bytes(snap)
+            if fetched is not None:
+                data, ctype = fetched
                 filename = str(snap.get('image_name') or 'campaign-image') \
                     .rsplit('/', 1)[-1]
-                ctype = snap.get('image_type') or 'image/png'
             elif snap.get('image_id'):
                 gen = await self._generated_record(snap['image_id'])
                 if not gen:
@@ -3874,7 +4105,7 @@ class DashboardServer:
         if doc and doc.get('logo_data'):
             data, ctype = self._campaign_composite_logo(
                 data, ctype, doc.get('logo_data'), doc.get('logo_type') or '')
-        return self._ok(**self._stage_broadcast_data(data, filename, ctype))
+        return self._ok(**await self._stage_broadcast_data(data, filename, ctype))
 
     async def campaigns_image_bytes(self, request):
         cid = str(request.match_info['cid'])
@@ -3886,13 +4117,14 @@ class DashboardServer:
         else:
             doc = await self._campaign_doc(cid)
             final = (doc or {}).get('final') or {}
-            if not doc or not final.get('image_data'):
+            if not doc or not (final.get('image_data') or final.get('image_key')):
                 return self._fail('Image not found', 404)
-            try:
-                raw = base64.b64decode(final['image_data'])
-            except Exception:
+            fetched = await self._campaign_snap_image_bytes(final)
+            if fetched is None:
                 return self._fail('Image not found', 404)
-            raw_type = final.get('image_type') or 'image/png'
+            raw, raw_type = fetched
+            if final.get('image_data') and not final.get('image_key'):
+                await self._maybe_migrate_campaign_image(cid, final, raw, raw_type)
             data, ctype = await asyncio.to_thread(
                 self._image_resize, raw, raw_type, width)
             self._image_cache_put(
@@ -6017,7 +6249,7 @@ class DashboardServer:
 
     # ---- broadcasts / scheduled messages (dashboard features) ----
 
-    def _prepare_broadcast(self, body: dict):
+    async def _prepare_broadcast(self, body: dict):
         '''Validate a broadcast body and build send() kwargs.
         Returns (send_kwargs, media_token, image_token, error_response).'''
         actor = body.get('actor_id')
@@ -6039,11 +6271,16 @@ class DashboardServer:
         media = body.get('media')
         image_token = str(body.get('image_token') or '')
         if image_token:
-            media = self._ai_images.get(image_token) or media
+            resolved_image = await self._resolve_ai_image(image_token)
+            if resolved_image:
+                media = resolved_image
         media_token = str(body.get('media_token') or '')
         # Peek, don't pop: the staged token is only consumed after a
         # successful send, so a failed broadcast can be retried as-is.
-        uploaded = self._broadcast_media.get(media_token) if media_token else None
+        # Resolution checks RAM first, then persisted Filebase/GridFS
+        # storage, so a bot restart no longer loses the attachment.
+        uploaded = await self._resolve_staged_media(media_token) \
+            if media_token else None
         kind = str(body.get('kind') or 'text')
         if uploaded is not None:
             stream = BytesIO(uploaded['data'])
@@ -6051,17 +6288,18 @@ class DashboardServer:
             media = stream
             if kind in ('', 'text'):
                 kind = uploaded['kind']
-        # Staged media lives only in memory: after a bot restart (or the
-        # 30-minute staging expiry) the token is gone. Fail loudly here
-        # instead of sending a photo-kind broadcast with no media, which
-        # fails cryptically on every single target.
+        # Staged media is persisted (Filebase/GridFS), so reaching this
+        # point means the token genuinely no longer exists (already used,
+        # cleaned up after 7 days, or staged before persistent storage).
+        # Fail loudly instead of sending a photo-kind broadcast with no
+        # media, which fails cryptically on every single target.
         if media_token and uploaded is None and not media:
             return None, media_token, image_token, self._fail(
-                'Staged media expired (the bot restarted or the staging '
-                'limit passed). Please attach the image again.')
+                'Staged media not found (it may already have been used or '
+                'cleaned up). Please attach the image again.')
         if image_token and media is None:
             return None, media_token, image_token, self._fail(
-                'Generated image expired. Please attach or generate it again.')
+                'Generated image not found. Please attach or generate it again.')
         send_kwargs = {
             'actor_id': actor, 'kind': kind,
             'text': str(body.get('text') or ''),
@@ -6075,26 +6313,28 @@ class DashboardServer:
         }
         return send_kwargs, media_token, image_token, None
 
-    def _consume_broadcast_tokens(self, media_token, image_token, result):
+    async def _consume_broadcast_tokens(self, media_token, image_token, result):
         # Consume staged media only on a fully successful send. On any
         # failure (including partial delivery) the token stays valid so
         # the failed recipients can be resent with the same attachment.
         if result.get('sent') and not result.get('failed'):
             if media_token:
                 self._broadcast_media.pop(media_token, None)
+                await self._delete_staged_media('broadcast-staged', media_token)
             if image_token:
                 self._ai_images.pop(image_token, None)
+                await self._delete_staged_media('ai-images', image_token)
 
     async def broadcasts(self, request):
         if request.method == 'GET':
             return self._ok(history=await self.db.list_broadcasts())
         body = await self._json(request)
         send_kwargs, media_token, image_token, err = \
-            self._prepare_broadcast(body)
+            await self._prepare_broadcast(body)
         if err is not None:
             return err
         result = await self._broadcast_service().send(**send_kwargs)
-        self._consume_broadcast_tokens(media_token, image_token, result)
+        await self._consume_broadcast_tokens(media_token, image_token, result)
         if not result.get('ok') and result.get('error'):
             return self._fail(result['error'])
         # Attempted broadcasts (even partly failed) are successful requests:
@@ -6109,7 +6349,7 @@ class DashboardServer:
         plain JSON error before streaming starts.'''
         body = await self._json(request)
         send_kwargs, media_token, image_token, err = \
-            self._prepare_broadcast(body)
+            await self._prepare_broadcast(body)
         if err is not None:
             return err
         queue: asyncio.Queue = asyncio.Queue()
@@ -6126,7 +6366,7 @@ class DashboardServer:
                 await queue.put({'type': 'error',
                                  'error': 'Broadcast failed unexpectedly'})
                 return
-            self._consume_broadcast_tokens(media_token, image_token, result)
+            await self._consume_broadcast_tokens(media_token, image_token, result)
             await queue.put({
                 'type': 'result',
                 'result': {k: v for k, v in result.items() if k != 'ok'},
@@ -6175,10 +6415,13 @@ class DashboardServer:
             if image_bytes:
                 image_token = secrets.token_hex(8)
                 self._ai_images[image_token] = image_bytes
+                await self._persist_staged_media(
+                    'ai-images', image_token, image_bytes,
+                    'ai-image.png', 'image/png', 'photo')
         return self._ok(text=text, image_token=image_token)
 
     async def broadcast_upload(self, request):
-        '''Stage a local file for the next broadcast (token-based, memory only).'''
+        '''Stage a local file for the next broadcast (persisted token).'''
         body = await self._json(request)
         filename = str(body.get('filename') or 'upload')[:255]
         if not str(body.get('data') or ''):
@@ -6203,28 +6446,10 @@ class DashboardServer:
         limit_mb = self.cfg.files.max_file_size_mb if self.cfg.files else 20
         if len(data) > max(1, limit_mb) * 1024 * 1024:
             return self._fail(f'File exceeds the {limit_mb} MB limit')
-        # Bound the staging cache so abandoned uploads cannot grow forever:
-        # drop stale tokens after 30 minutes and keep the whole cache under
-        # roughly 96 MB / 40 files.
-        now = time.monotonic()
-        for key, item in list(self._broadcast_media.items()):
-            if now - item.get('ts', now) > 1800:
-                self._broadcast_media.pop(key, None)
-        total = sum(len(item.get('data') or b'')
-                    for item in self._broadcast_media.values())
-        while self._broadcast_media and (
-                len(self._broadcast_media) >= 40
-                or total + len(data) > 96 * 1024 * 1024):
-            key = next(iter(self._broadcast_media))
-            total -= len(self._broadcast_media[key].get('data') or b'')
-            self._broadcast_media.pop(key, None)
-        token = secrets.token_hex(12)
-        self._broadcast_media[token] = {
-            'data': data, 'filename': filename,
-            'content_type': content_type, 'kind': kind, 'ts': now,
-        }
-        return self._ok(media_token=token, filename=filename,
-                        content_type=content_type, kind=kind, size=len(data))
+        # Staging persists the bytes (Filebase first, GridFS fallback) so
+        # the token survives bot restarts; RAM is only a fast-path cache.
+        return self._ok(**await self._stage_broadcast_data(
+            data, filename, content_type, kind=kind))
 
     # ---- broadcast templates (saved posts: text + optional media) ----
 
@@ -6242,13 +6467,92 @@ class DashboardServer:
             'buttons': BroadcastService.clean_inline_buttons(
                 doc.get('buttons')),
             'kind': doc.get('kind') or 'text',
-            'has_media': bool(doc.get('media_data')),
+            'has_media': bool(doc.get('media_data') or doc.get('media_key')),
             'media_name': doc.get('media_name') or '',
             'media_type': doc.get('media_type') or '',
-            'media_kb': (len(doc.get('media_data') or '') * 3 // 4) // 1024,
+            'media_kb': (int(doc.get('media_size') or 0) // 1024
+                         if doc.get('media_size')
+                         else (len(doc.get('media_data') or '') * 3 // 4) // 1024),
             'created_at': _json_safe(doc.get('created_at')),
             'updated_at': _json_safe(doc.get('updated_at')),
         }
+
+    async def _store_template_media(self, tid: str, filename: str,
+                                    ctype: str, raw: bytes) -> dict:
+        '''Store template media in Filebase (Mongo base64 fallback).
+
+        New templates never embed media in Mongo when Filebase works;
+        the legacy media_data field remains the fallback so previews and
+        scheduled sends keep working even while storage is unreachable.'''
+        fields = {'media_data': '', 'media_name': filename or '',
+                  'media_type': ctype or '', 'media_storage': '',
+                  'media_bucket': '', 'media_key': '', 'media_size': len(raw)}
+        try:
+            client = await self._media_storage_client()
+        except Exception:
+            client = None
+        if client is not None and getattr(client, 'configured', False) \
+                and getattr(client, 'bucket', ''):
+            key = f'broadcast-templates/{tid}/{filename}'
+            try:
+                await client.put_object(key, raw, ctype or 'application/octet-stream')
+                fields.update({'media_storage': 'filebase',
+                               'media_bucket': client.bucket, 'media_key': key})
+                return fields
+            except Exception:
+                logger.warning('Filebase template media put failed for %s; '
+                               'keeping the Mongo copy', tid, exc_info=True)
+        fields.update({'media_data': base64.b64encode(raw).decode(),
+                       'media_storage': 'mongo'})
+        return fields
+
+    async def _delete_template_media_object(self, doc: dict | None) -> None:
+        if not doc or not doc.get('media_key'):
+            return
+        try:
+            client = await self._media_storage_client()
+            bucket = doc.get('media_bucket') or getattr(client, 'bucket', '')
+            await client.for_bucket(bucket).delete_object(doc['media_key'])
+        except Exception:
+            logger.debug('Could not delete template media object', exc_info=True)
+
+    async def _template_media_bytes(self, doc: dict, *,
+                                    migrate: bool = False) -> bytes | None:
+        '''Template media bytes from Filebase, else the legacy Mongo copy.
+
+        With migrate=True a legacy Mongo copy is uploaded to Filebase and
+        the doc switched over (bytes are still returned either way, so the
+        dashboard preview works before and after migration).'''
+        if not doc:
+            return None
+        if doc.get('media_key'):
+            try:
+                client = await self._media_storage_client()
+                bucket = doc.get('media_bucket') or getattr(client, 'bucket', '')
+                return await client.for_bucket(bucket).get_object(doc['media_key'])
+            except Exception:
+                logger.warning('Filebase template media fetch failed for %s',
+                               doc.get('_id'), exc_info=True)
+                if not doc.get('media_data'):
+                    return None
+        if doc.get('media_data'):
+            try:
+                raw = base64.b64decode(str(doc['media_data']))
+            except Exception:
+                return None
+            if migrate and raw and not doc.get('media_key'):
+                try:
+                    fields = await self._store_template_media(
+                        str(doc.get('_id') or ''),
+                        str(doc.get('media_name') or 'media'),
+                        str(doc.get('media_type') or ''), raw)
+                    if fields.get('media_key'):
+                        await self._templates_coll().update_one(
+                            {'_id': doc.get('_id')}, {'$set': fields})
+                except Exception:
+                    logger.debug('Template media migration skipped', exc_info=True)
+            return raw or None
+        return None
 
     async def broadcast_templates(self, request):
         '''GET: list templates (no media bytes). POST: create/update one.
@@ -6279,10 +6583,10 @@ class DashboardServer:
             except RuntimeError as exc:
                 return self._fail(str(exc))
         elif media_token:
-            staged = self._broadcast_media.get(media_token)
+            staged = await self._resolve_staged_media(media_token)
             if staged is None:
                 return self._fail(
-                    'Staged media expired — attach the file again, then '
+                    'Staged media not found — attach the file again, then '
                     'save as template.')
             media_upload = {
                 'filename': staged.get('filename') or 'media',
@@ -6292,10 +6596,10 @@ class DashboardServer:
             if kind_in in ('', 'text'):
                 kind_in = staged.get('kind') or 'photo'
         elif image_token:
-            raw = self._ai_images.get(image_token)
+            raw = await self._resolve_ai_image(image_token)
             if raw is None:
                 return self._fail(
-                    'Generated image expired — attach or generate it again.')
+                    'Generated image not found — attach or generate it again.')
             media_upload = {
                 'filename': 'ai-image.png',
                 'content_type': 'image/png',
@@ -6318,14 +6622,19 @@ class DashboardServer:
                       'text': text, 'buttons': buttons,
                       'kind': kind, 'updated_at': now}
             if media_upload:
-                update.update({
-                    'media_data': media_upload['data'],
-                    'media_name': media_upload['filename'],
-                    'media_type': media_upload['content_type'],
-                })
+                old_key = (existing or {}).get('media_key')
+                update.update(await self._store_template_media(
+                    tid, media_upload['filename'],
+                    media_upload['content_type'],
+                    base64.b64decode(media_upload['data'])))
+                if old_key and old_key != update.get('media_key'):
+                    await self._delete_template_media_object(existing)
             elif body.get('clear_media'):
+                await self._delete_template_media_object(existing)
                 update.update({'media_data': '', 'media_name': '',
-                               'media_type': '', 'kind': 'text'})
+                               'media_type': '', 'media_storage': '',
+                               'media_bucket': '', 'media_key': '',
+                               'media_size': 0, 'kind': 'text'})
             await coll.update_one({'_id': tid}, {'$set': update})
             doc = await coll.find_one({'_id': tid})
             return self._ok(template=self._template_view(doc or existing))
@@ -6339,31 +6648,40 @@ class DashboardServer:
             'text': text,
             'buttons': buttons,
             'kind': kind,
-            'media_data': media_upload['data'] if media_upload else '',
+            'media_data': '',
             'media_name': media_upload['filename'] if media_upload else '',
             'media_type': media_upload['content_type'] if media_upload else '',
+            'media_storage': '', 'media_bucket': '', 'media_key': '',
+            'media_size': 0,
             'created_at': now, 'updated_at': now,
         }
+        if media_upload:
+            doc.update(await self._store_template_media(
+                tid, media_upload['filename'], media_upload['content_type'],
+                base64.b64decode(media_upload['data'])))
         await coll.insert_one(doc)
         return self._ok(template=self._template_view(doc))
 
     async def broadcast_template_delete(self, request):
         tid = str(request.match_info.get('tid') or '')
-        result = await self._templates_coll().delete_one({'_id': tid})
+        coll = self._templates_coll()
+        doc = await coll.find_one({'_id': tid})
+        result = await coll.delete_one({'_id': tid})
+        if result.deleted_count:
+            await self._delete_template_media_object(doc)
         return self._ok(deleted=bool(result.deleted_count))
 
     async def broadcast_template_media(self, request):
         doc = await self._templates_coll().find_one(
             {'_id': str(request.match_info.get('tid') or '')})
-        if not doc or not doc.get('media_data'):
+        if not doc or not (doc.get('media_data') or doc.get('media_key')):
             return self._fail('No media for this template', 404)
-        try:
-            raw = base64.b64decode(doc['media_data'])
-        except Exception:
+        raw = await self._template_media_bytes(doc, migrate=True)
+        if not raw:
             return self._fail('No media for this template', 404)
         return web.Response(
             body=raw, content_type=doc.get('media_type') or 'image/png',
-            headers={'Cache-Control': 'no-store'})
+            headers={'Cache-Control': 'private, max-age=300'})
 
     async def schedule(self, request):
         if request.method == 'GET':
@@ -6426,7 +6744,8 @@ class DashboardServer:
             # Template schedules carry their own kind/media resolution in
             # ScheduleService; plain schedules keep the submitted kind.
             'kind': (str(template_doc.get('kind') or 'photo').casefold()
-                     if template_doc and template_doc.get('media_data')
+                     if template_doc and (template_doc.get('media_data')
+                                          or template_doc.get('media_key'))
                      else kind),
             'template_id': template_id,
             'template_name': str(template_doc.get('name') or '')[:120]

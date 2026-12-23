@@ -252,6 +252,94 @@ async def test_prompt_preview_reports_unreachable_model_endpoint(
     assert 'clearer prompt' not in preview['error']
 
 
+async def test_staged_broadcast_media_survives_ram_loss(client, dashboard):
+    '''Staged uploads are persisted (Filebase/GridFS), so clearing the RAM
+    cache (bot restart) no longer loses the attachment.'''
+    server, _, _ = dashboard
+    raw = b'\xff\xd8\xff staged-promo-bytes'
+    status, up = await jpost(client, '/api/broadcasts/upload', {
+        'filename': 'promo.jpg', 'content_type': 'image/jpeg',
+        'data': base64.b64encode(raw).decode()}, headers=headers())
+    assert status == 200, up
+    token = up['media_token']
+    assert up.get('storage') in ('filebase', 'gridfs')
+    server._broadcast_media.clear()  # simulate a bot restart
+    kwargs, _mt, _it, err = await server._prepare_broadcast({
+        'kind': 'photo', 'text': 'hi', 'group_ids': [], 'media_token': token})
+    assert err is None
+    assert kwargs['media'].read() == raw
+    # A fully successful send consumes the persisted copy too.
+    await server._consume_broadcast_tokens(token, '', {'sent': 1, 'failed': 0})
+    _k2, _m2, _i2, err2 = await server._prepare_broadcast({
+        'kind': 'photo', 'text': 'hi', 'group_ids': [], 'media_token': token})
+    assert err2 is not None
+
+
+async def test_template_from_persisted_staged_token_and_preview(
+        client, dashboard):
+    '''Save-as-template works from a persisted staged token after RAM loss,
+    and the stored-media preview endpoint serves the bytes.'''
+    server, _, _ = dashboard
+    raw = b'\x89PNG staged-template-bytes'
+    status, up = await jpost(client, '/api/broadcasts/upload', {
+        'filename': 'tpl.png', 'content_type': 'image/png',
+        'data': base64.b64encode(raw).decode()}, headers=headers())
+    assert status == 200, up
+    server._broadcast_media.clear()
+    status, saved = await jpost(client, '/api/broadcast-templates', {
+        'name': 'Persisted tpl', 'text': 'hello tpl',
+        'media_token': up['media_token']}, headers=headers())
+    assert status == 200, saved
+    tpl = saved['template']
+    assert tpl['has_media'] is True
+    response = await client.get(
+        f"/api/broadcast-templates/{tpl['id']}/media", headers=headers())
+    assert response.status == 200
+    assert await response.read() == raw
+
+
+def test_encryption_persistent_key_keeps_legacy_values_readable(monkeypatch):
+    '''New encryptions use the stable persistent key; values encrypted under
+    the legacy URI-derived key remain decryptable (fallback), so rotating
+    MONGODB_URI no longer bricks stored secrets.'''
+    import sirchatalot.db as dbmod
+
+    monkeypatch.setattr(dbmod, '_PERSISTENT_KEY', None)
+    monkeypatch.setattr(dbmod, '_ENCRYPTION_KEY', None)
+    legacy = dbmod._encrypt_value('old-secret')
+    assert dbmod._decrypt_value(legacy) == 'old-secret'
+    monkeypatch.setattr(dbmod, '_PERSISTENT_KEY', b'\x01' * 32)
+    assert dbmod._decrypt_value(legacy) == 'old-secret'
+    assert not dbmod.secret_unreadable(legacy)
+    fresh = dbmod._encrypt_value('new-secret')
+    assert fresh != legacy
+    assert dbmod._decrypt_value(fresh) == 'new-secret'
+    assert not dbmod.secret_unreadable(fresh)
+
+
+async def test_put_document_falls_back_to_gridfs_when_storage_fails(
+        dashboard, monkeypatch):
+    '''A broken Filebase secret (403 on put) must not break uploads: the
+    document falls back to Mongo GridFS and stays readable.'''
+    _server, db, _cfg = dashboard
+
+    class BadClient:
+        configured = True
+        bucket = 'broken-bucket'
+
+        async def put_object(self, *args, **kwargs):
+            raise RuntimeError('S3 PUT failed (HTTP 403): AccessDenied')
+
+    async def bad_client(self):
+        return BadClient()
+
+    monkeypatch.setattr(Database, '_media_client', bad_client)
+    blob = await db.put_document('owner1', 'note.txt', b'hello gridfs',
+                                 register=False)
+    assert blob is not None and not str(blob).startswith('s3:')
+    assert await db.get_document('owner1', 'note.txt') == b'hello gridfs'
+
+
 async def test_prompt_preview_retries_once_and_folds_quality(client, dashboard,
                                                              monkeypatch):
     '''Undecodable first output is retried; flattened quality is folded.'''
