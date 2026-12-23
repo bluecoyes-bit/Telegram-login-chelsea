@@ -309,7 +309,9 @@ class ErrorNotifier:
 
     async def __call__(self, update, context) -> None:
         error = context.error
-        logger.error('Unhandled error in handler: %s', safe_error_text(error))
+        # Full traceback: safe_error_text alone hid WHERE a handler crashed
+        # (e.g. None.text on an edited message), making live diagnosis guesswork.
+        logger.exception('Unhandled error in handler: %s', safe_error_text(error))
         message = getattr(update, 'effective_message', None)
         if message is not None:
             try:
@@ -478,20 +480,23 @@ async def set_command_menu(bot, cfg: AppConfig, db: Database) -> None:
 
 
 def register_handlers(application: Application) -> None:
-    application.add_handler(CommandHandler('start', handlers.start))
-    application.add_handler(CommandHandler('help', handlers.help_command))
-    application.add_handler(CommandHandler('retry', handlers.retry_command))
-    application.add_handler(CommandHandler('undo', handlers.undo_command))
-    application.add_handler(CommandHandler('delete', handlers.delete_command))
-    application.add_handler(CommandHandler('statistics', handlers.statistics_command))
-    application.add_handler(CommandHandler('limit', handlers.limit_command))
-    application.add_handler(CommandHandler('style', handlers.style_command))
-    application.add_handler(CommandHandler('model', handlers.model_command))
-    application.add_handler(CommandHandler('imagine', handlers.imagine_command))
-    application.add_handler(CommandHandler('listfiles', handlers.list_files_command))
-    application.add_handler(CommandHandler('deletefiles', handlers.delete_files_command))
-    application.add_handler(CommandHandler('memory', handlers.memory_command))
-    application.add_handler(CommandHandler('tools', handlers.tools_command))
+    # UpdateType.MESSAGE everywhere: edited messages must not re-trigger
+    # handlers (update.message is None for them; see MessageHandlers below).
+    new_only = filters.UpdateType.MESSAGE
+    application.add_handler(CommandHandler('start', handlers.start, filters=new_only))
+    application.add_handler(CommandHandler('help', handlers.help_command, filters=new_only))
+    application.add_handler(CommandHandler('retry', handlers.retry_command, filters=new_only))
+    application.add_handler(CommandHandler('undo', handlers.undo_command, filters=new_only))
+    application.add_handler(CommandHandler('delete', handlers.delete_command, filters=new_only))
+    application.add_handler(CommandHandler('statistics', handlers.statistics_command, filters=new_only))
+    application.add_handler(CommandHandler('limit', handlers.limit_command, filters=new_only))
+    application.add_handler(CommandHandler('style', handlers.style_command, filters=new_only))
+    application.add_handler(CommandHandler('model', handlers.model_command, filters=new_only))
+    application.add_handler(CommandHandler('imagine', handlers.imagine_command, filters=new_only))
+    application.add_handler(CommandHandler('listfiles', handlers.list_files_command, filters=new_only))
+    application.add_handler(CommandHandler('deletefiles', handlers.delete_files_command, filters=new_only))
+    application.add_handler(CommandHandler('memory', handlers.memory_command, filters=new_only))
+    application.add_handler(CommandHandler('tools', handlers.tools_command, filters=new_only))
 
     for name in ('pdf', 'document', 'details', 'websearch', 'panel', 'stop',
                  'learn', 'assigngroup', 'unassigngroup', 'assign',
@@ -499,7 +504,7 @@ def register_handlers(application: Application) -> None:
                  'webtoken', 'accept', 'registergroup', 'mygroups',
                  'grouppanel', 'groupset'):
         application.add_handler(
-            CommandHandler(name, handlers.command_handler(name)))
+            CommandHandler(name, handlers.command_handler(name), filters=new_only))
 
     application.add_handler(ChatMemberHandler(
         handlers.chat_member, ChatMemberHandler.CHAT_MEMBER))
@@ -507,7 +512,8 @@ def register_handlers(application: Application) -> None:
     application.add_handler(ChatMemberHandler(
         handlers.chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     application.add_handler(MessageHandler(
-        filters.StatusUpdate.NEW_CHAT_MEMBERS, handlers.group_new_members))
+        filters.UpdateType.MESSAGE & filters.StatusUpdate.NEW_CHAT_MEMBERS,
+        handlers.group_new_members))
 
     application.add_handler(CallbackQueryHandler(handlers.model_button, pattern=r'^model:'))
     application.add_handler(CallbackQueryHandler(handlers.style_button, pattern=r'^style:'))
@@ -517,11 +523,21 @@ def register_handlers(application: Application) -> None:
     application.add_handler(CallbackQueryHandler(handlers.teach_button, pattern=r'^teach_(save|cancel):'))
     application.add_handler(CallbackQueryHandler(handlers.tool_approval_button, pattern=r'^tool_(approve|deny):'))
 
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handlers.answer))
+    # UpdateType.MESSAGE: only brand-new messages. PTB's MessageHandler
+    # otherwise matches edited messages / channel posts via
+    # effective_message while update.message is None — handlers then crash
+    # on None.text (seen live when a photo caption was edited in a group).
     application.add_handler(MessageHandler(
-        filters.VOICE | filters.VIDEO | filters.VIDEO_NOTE, handlers.answer_voice_or_video))
-    application.add_handler(MessageHandler(filters.PHOTO, handlers.process_image))
-    application.add_handler(MessageHandler(DOCUMENT_FILTER, handlers.downloader))
+        filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND,
+        handlers.answer))
+    application.add_handler(MessageHandler(
+        filters.UpdateType.MESSAGE
+        & (filters.VOICE | filters.VIDEO | filters.VIDEO_NOTE),
+        handlers.answer_voice_or_video))
+    application.add_handler(MessageHandler(
+        filters.UpdateType.MESSAGE & filters.PHOTO, handlers.process_image))
+    application.add_handler(MessageHandler(
+        filters.UpdateType.MESSAGE & DOCUMENT_FILTER, handlers.downloader))
 
 
 class _EarlyApplication:

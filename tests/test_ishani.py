@@ -1649,6 +1649,68 @@ async def test_none_outcome_replies_in_jazmin_voice(db):
     assert handlers.GENERIC_ERROR == 'Mai thodi der me baat karti hoon...'
 
 
+async def test_edited_message_update_does_not_crash_group_gate(db):
+    '''Live regression: editing a photo caption in a group arrives as an
+    edited_message update (update.message is None, effective_message set).
+    The group gate used to crash with "'NoneType' object has no attribute
+    'text'", and the bot replied "Sorry, something went wrong...".'''
+    from sirchatalot.tg import handlers
+
+    center, persona, groups, cfg = make_center(db)
+    await groups.ensure_group(-1001, 'Inspiration Group')
+    services = Services(cfg=cfg, db=db, registry=None, chat=None,
+                        persona=persona, groups=groups, commands=center)
+    update = FakeUpdate('edited caption @testbot', 42, chat_id=-1001,
+                        chat_type='supergroup')
+    update.message = None  # edited_message updates carry no .message
+    update.effective_chat.title = 'Inspiration Group'
+    update.effective_message.caption = None
+    update.effective_message.photo = None
+    allowed = await handlers._group_message_allowed(
+        update, FakeContext(services), services)
+    assert isinstance(allowed, bool)
+
+
+def test_registered_handlers_ignore_edited_messages(db):
+    '''Edited messages must never re-trigger handlers: PTB matches them via
+    effective_message while update.message is None.'''
+    from datetime import datetime, timezone
+
+    from telegram import Chat, Message, PhotoSize, Update, User
+    from telegram.ext import MessageHandler
+
+    from sirchatalot.app import ConnectionWatchdog, build_application
+    from sirchatalot.tg import handlers
+
+    cfg = make_config(telegram={'token': '123456:test-token'})
+    application = build_application(
+        cfg, db, ConnectionWatchdog(cfg.telegram.network))
+    chat = Chat(id=-1001, type='supergroup')
+    user = User(id=42, first_name='Tester', is_bot=False)
+    when = datetime.now(timezone.utc)
+    text_msg = Message(message_id=1, date=when, chat=chat, from_user=user,
+                       text='hello there')
+    photo_msg = Message(message_id=2, date=when, chat=chat, from_user=user,
+                        photo=[PhotoSize(file_id='f', file_unique_id='u',
+                                         width=10, height=10)],
+                        caption='edited caption')
+    by_callback = {}
+    for group_handlers in application.handlers.values():
+        for handler in group_handlers:
+            if isinstance(handler, MessageHandler):
+                by_callback[getattr(handler.callback, '__name__', '')] = handler
+    answer_handler = by_callback['answer']
+    photo_handler = by_callback['process_image']
+    assert not answer_handler.check_update(
+        Update(update_id=1, edited_message=text_msg))
+    assert answer_handler.check_update(Update(update_id=2, message=text_msg))
+    assert not photo_handler.check_update(
+        Update(update_id=3, edited_message=photo_msg))
+    assert photo_handler.check_update(Update(update_id=4, message=photo_msg))
+    assert handlers._effective_message(
+        Update(update_id=5, edited_message=text_msg)) is text_msg
+
+
 async def test_telegram_adapter_help_and_confirmation(db):
     from sirchatalot.tg import handlers
 
@@ -3779,7 +3841,7 @@ def test_complete_prompt_example_loads_human_parameters():
     '''The complete example carries every human-chat control parameter.'''
     with open('web/dashboard.html', 'r', encoding='utf-8') as f:
         html = f.read()
-    for marker in ('Chat style (human-like)', 'Dost ki tarah short, natural chat karo',
+    for marker in ('Chat style (human-like)', 'Dost ki tarah chat karo: chhote natural jawab',
                    'Split long replies into short messages: on',
                    'Ignore acknowledgements: no', 'Ignore endings: no',
                    'Mirror the user\'s language naturally: yes'):

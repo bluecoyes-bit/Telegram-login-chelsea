@@ -122,7 +122,8 @@ def is_authorized(func):
 
     @wraps(func)
     async def wrapped(update: Update, context: ContextTypes.DEFAULT_TYPE, *args, **kwargs):
-        text = update.message.text if update.message is not None else None
+        _em = update.effective_message
+        text = _em.text if _em is not None else None
         access = await check_user(update, context, text, check_rate=check_rate)
         if access is not True:
             return None

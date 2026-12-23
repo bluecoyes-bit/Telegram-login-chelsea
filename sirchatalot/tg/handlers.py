@@ -183,13 +183,25 @@ def _admin_only(func):
     return wrapped
 
 
+def _effective_message(update):
+    '''The message this update is about, whatever its kind.
+
+    update.message is None for edited messages, channel posts and several
+    other update types, while effective_message always points at the
+    relevant message. Handlers must never assume .message exists — doing
+    so crashed live with "'NoneType' object has no attribute 'text'" when
+    a photo caption was edited in a group.'''
+    return (getattr(update, 'effective_message', None)
+            or getattr(update, 'message', None))
+
+
 def _reply_context(update) -> dict | None:
     '''Structured reference to the message this one replies to, if any.
 
     Role is 'assistant' for bot messages and 'user' otherwise; the quoted
     Telegram date is kept as ts so the bot can mention when it was sent.
     '''
-    message = getattr(update, 'message', None)
+    message = _effective_message(update)
     quoted = getattr(message, 'reply_to_message', None) if message else None
     if quoted is None:
         return None
@@ -224,7 +236,7 @@ def _reply_context(update) -> dict | None:
 async def _attach_quoted_photo(update, context, services) -> None:
     '''Attach the photo this message replies to, so the model sees the exact
     media being referenced (reply prefix carries only its caption text).'''
-    message = getattr(update, 'message', None)
+    message = _effective_message(update)
     quoted = getattr(message, 'reply_to_message', None) if message else None
     photos = getattr(quoted, 'photo', None) if quoted else None
     if not photos:
@@ -273,8 +285,9 @@ async def run_ishani_command(update: Update, context: ContextTypes.DEFAULT_TYPE,
         await update.effective_message.reply_text(
             'The command center is not available.')
         return
+    _msg = _effective_message(update)
     parsed_name, args, rest = _parse_command(
-        update.message.text if update.message else '')
+        _msg.text if _msg and _msg.text else '')
     name = (name or parsed_name).lower()
     if not name:
         return
@@ -288,8 +301,8 @@ async def run_ishani_command(update: Update, context: ContextTypes.DEFAULT_TYPE,
     chat = update.effective_chat
     user = update.effective_user
     reply_to = None
-    if update.message and update.message.reply_to_message:
-        reply_to = update.message.reply_to_message.from_user
+    if _msg and _msg.reply_to_message:
+        reply_to = _msg.reply_to_message.from_user
     ctx = CommandContext(
         actor_id=user.id,
         actor_name=user.first_name or user.full_name or '',
@@ -326,7 +339,8 @@ def command_handler(name: str):
 # ---- commands ----
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    access = await check_user(update, context, update.message.text if update.message else None)
+    _msg = _effective_message(update)
+    access = await check_user(update, context, _msg.text if _msg else None)
     if access is not True:
         return
     await run_ishani_command(update, context, 'start')
@@ -576,8 +590,9 @@ async def answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     # confirm-before-save lesson proposal instead of a normal reply.
     try:
         _auto_cfg = await automation_mod.get_config(services.db)
+        _em = _effective_message(update)
         _lesson = automation_mod.extract_teach(
-            update.message.text if update.message else '', _auto_cfg)
+            (_em.text or _em.caption or '') if _em else '', _auto_cfg)
     except Exception:
         _lesson = None
     if _lesson:
@@ -623,11 +638,14 @@ async def answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                                      'dm_nudged')
         except Exception:
             logger.debug('Lead dm_nudged flag failed', exc_info=True)
+    _em = _effective_message(update)
+    if _em is None:
+        return
     status = StatusReporter(update)
     async with typing_action(context, update.effective_chat.id):
         await _attach_quoted_photo(update, context, services)
         outcome = await services.chat.process_text(
-            update.effective_user.id, update.message.text, on_status=status,
+            update.effective_user.id, _em.text or _em.caption or '', on_status=status,
             scope=scope, history_id=history_id, group=group,
             reply_to=_reply_context(update), include_sources=False,
             rag_grounded=bool(group and group.get('group_mode')
@@ -773,7 +791,9 @@ async def _group_message_allowed(update, context, services) -> bool:
     if groups is None:
         return True
     chat = update.effective_chat
-    message = update.message
+    message = _effective_message(update)
+    if message is None:
+        return False
     persona = getattr(services, 'persona', None)
     await groups.ensure_group(chat.id, chat.title)
     settings = await groups.effective_settings(chat.id)
@@ -907,11 +927,14 @@ async def answer_voice_or_video(update: Update, context: ContextTypes.DEFAULT_TY
     if services.chat.audio_engine is None:
         await update.effective_message.reply_text('Sorry, speech-to-text is not available.')
         return
-    media = update.message.voice or update.message.video or update.message.video_note
+    _em = _effective_message(update)
+    if _em is None:
+        return
+    media = _em.voice or _em.video or _em.video_note
     async with typing_action(context, update.effective_chat.id):
         tg_file = await context.bot.get_file(media.file_id)
         extension = os.path.splitext(tg_file.file_path or '')[1] or (
-            '.ogg' if update.message.voice else '.mp4')
+            '.ogg' if _em.voice else '.mp4')
         os.makedirs(VOICE_DIR, exist_ok=True)
         file_path = os.path.join(VOICE_DIR, f'{media.file_unique_id}{extension}')
         status = StatusReporter(update)
@@ -919,11 +942,11 @@ async def answer_voice_or_video(update: Update, context: ContextTypes.DEFAULT_TY
             await tg_file.download_to_drive(custom_path=file_path)
             await _record_media(
                 services, user_id=update.effective_user.id,
-                file_type='voice' if update.message.voice else 'video',
+                file_type='voice' if _em.voice else 'video',
                 file_size=getattr(media, 'file_size', 0) or 0,
                 file_id=getattr(media, 'file_id', ''),
                 file_unique_id=getattr(media, 'file_unique_id', ''),
-                content_type='audio/ogg' if update.message.voice else 'video/mp4',
+                content_type='audio/ogg' if _em.voice else 'video/mp4',
                 location={'storage': 'telegram'})
             result = await services.chat.process_audio(
                 update.effective_user.id, file_path, on_status=status,
@@ -959,13 +982,16 @@ async def process_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await update.effective_message.reply_text(
             f'Your current model ({spec.name}) does not support images.')
         return
+    _em = _effective_message(update)
+    if _em is None or not _em.photo:
+        return
     try:
-        tg_file = await context.bot.get_file(update.message.photo[-1].file_id)
+        tg_file = await context.bot.get_file(_em.photo[-1].file_id)
         image_bytes = await tg_file.download_as_bytearray()
         image_b64 = await resize_image_b64(bytes(image_bytes),
                                            services.cfg.chat.image_size)
         await _attach_quoted_photo(update, context, services)
-        photo = update.message.photo[-1]
+        photo = _em.photo[-1]
         if image_b64 is None or not await services.chat.add_image(
                 user_id, image_b64, file_id=photo.file_id,
                 file_unique_id=photo.file_unique_id,
@@ -973,7 +999,7 @@ async def process_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             await update.effective_message.reply_text(
                 'Sorry, something went wrong with image processing.')
             return
-        caption = update.message.caption
+        caption = _em.caption
         if caption:
             status = StatusReporter(update)
             async with typing_action(context, update.effective_chat.id):
@@ -1000,7 +1026,9 @@ async def imagine_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await update.effective_message.reply_text('Sorry, image generation is not supported.')
         return
     # strip the command itself, including the /imagine@botname group-chat form
-    prompt = re.sub(r'^/\w+(@\w+)?\s*', '', update.message.text).strip()
+    _em = _effective_message(update)
+    prompt = re.sub(r'^/\w+(@\w+)?\s*', '',
+                    (_em.text or _em.caption or '') if _em else '').strip()
     async with typing_action(context, update.effective_chat.id):
         image_bytes, text = await services.chat.imagine(update.effective_user.id, prompt)
     if image_bytes is None:
@@ -1022,7 +1050,10 @@ async def downloader(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
     user_id = update.effective_user.id
     try:
-        document = update.message.document
+        _em = _effective_message(update)
+        document = _em.document if _em else None
+        if document is None:
+            return
         filename = sanitize_filename(document.file_name)
         tg_file = await context.bot.get_file(document.file_id)
         size_mb = (tg_file.file_size or 0) / 1024 / 1024
